@@ -1,15 +1,21 @@
-*.iml
+# Gradle
 .gradle/
-.idea/
-.cxx/
-local.properties
 build/
-app/build/
-app/.cxx/
+local.properties
+
+# Android
+*.apk
+*.aab
+*.keystore
+.cxx/
+
+# Fetched dependencies, never committed
 app/src/main/cpp/llama.cpp/
 app/src/main/assets/katex/
 app/src/main/assets/marked.min.js
 app/src/main/assets/purify.min.js
-*.apk
-*.aab
+
+# IDE
+.idea/
+*.iml
 .DS_Store

@@ -1,0 +1,32 @@
+name: Bug report
+description: Something does not work on your device
+labels: [bug]
+body:
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics
+      description: Open LocalMind, tap the model card, tap Copy, and paste here.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model file
+      placeholder: gemma-2-2b-it-Q4_K_M.gguf, 1.6 GB
+    validations:
+      required: true
+  - type: dropdown
+    id: accelerator
+    attributes:
+      label: Accelerator
+      options: [CPU, GPU, CPU + GPU]
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+    validations:
+      required: true

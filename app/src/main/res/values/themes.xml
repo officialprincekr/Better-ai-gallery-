@@ -1,3 +1,9 @@
 <resources>
-    <style name="Theme.GgufLite" parent="Theme.Material3.DayNight.NoActionBar" />
+    <style name="Theme.GgufLite" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">#6B3FE7</item>
+        <item name="colorSecondary">#5D55C8</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:navigationBarColor">?android:colorBackground</item>
+        <item name="android:windowActionModeOverlay">true</item>
+    </style>
 </resources>

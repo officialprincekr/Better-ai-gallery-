@@ -5,6 +5,7 @@ plugins {
 
 val enableVulkan: Boolean = (project.findProperty("enableVulkan")?.toString() ?: "true").toBoolean()
 val vulkanGlslc: String? = project.findProperty("vulkanGlslc")?.toString()?.takeIf { it.isNotBlank() }
+val vulkanIncludeDir: String? = project.findProperty("vulkanIncludeDir")?.toString()?.takeIf { it.isNotBlank() }
 
 android {
     namespace = "com.orimind.gguflite"
@@ -36,6 +37,7 @@ android {
                     "-DCMAKE_BUILD_TYPE=Release"
                 )
                 if (enableVulkan && vulkanGlslc != null) args += "-DVulkan_GLSLC_EXECUTABLE=$vulkanGlslc"
+                if (enableVulkan && vulkanIncludeDir != null) args += "-DVulkan_INCLUDE_DIR=$vulkanIncludeDir"
                 arguments += args
                 cppFlags += listOf("-std=c++17", "-fexceptions", "-frtti")
             }

@@ -7,90 +7,144 @@ import kotlinx.coroutines.flow.flowOn
 
 enum class Backend { CPU, GPU, CPU_GPU }
 
+/** Result of a load attempt, so the UI can tell the user what actually happened. */
+data class LoadResult(
+    val ok: Boolean,
+    val gpuLayers: Int,
+    val contextSize: Int,
+    val info: String,
+    val error: String,
+    val fellBackToCpu: Boolean
+)
+
 class LlamaBridge {
+
     companion object {
-        init { System.loadLibrary("gguflite") }
+        @Volatile private var libraryError: String? = null
+
+        init {
+            libraryError = try {
+                System.loadLibrary("gguflite"); null
+            } catch (t: Throwable) {
+                t.message ?: t.toString()
+            }
+        }
     }
 
     private var handle: Long = 0L
 
-    external fun nativeInit()
-    external fun nativeLayerCount(path: String): Int
-    external fun nativeLoadModel(path: String, nGpuLayers: Int, nCtx: Int, nThreads: Int): Long
-    external fun nativeFree(handle: Long)
-    external fun nativeApplyTemplate(handle: Long, roles: Array<String>, contents: Array<String>): String
-    external fun nativeStart(handle: Long, prompt: String): Int
-    external fun nativeNext(handle: Long): String?
-    external fun nativeStop(handle: Long)
+    private external fun nativeInit()
+    private external fun nativeLastError(): String
+    private external fun nativeBackends(): String
+    private external fun nativeSupportsGpu(): Boolean
+    private external fun nativeLayerCount(path: String): Int
+    private external fun nativeLoadModel(
+        path: String, nGpuLayers: Int, nCtx: Int, nThreads: Int, nBatch: Int
+    ): Long
+    private external fun nativeFree(handle: Long)
+    private external fun nativeModelInfo(handle: Long): String
+    private external fun nativeApplyTemplate(
+        handle: Long, roles: Array<String>, contents: Array<String>
+    ): String
+    private external fun nativeStart(handle: Long, prompt: String, nPredict: Int): Int
+    private external fun nativeNext(handle: Long): String?
+    private external fun nativeStop(handle: Long)
 
-    fun init() = nativeInit()
+    /** Null when the native library loaded; otherwise the linker error. */
+    val loadError: String? get() = libraryError
 
     val isLoaded: Boolean get() = handle != 0L
 
-    /** True only when the Vulkan GPU backend was compiled into this APK. */
+    /** True only when a GPU backend was compiled into this APK. */
     val vulkanCompiled: Boolean get() = BuildConfig.VULKAN_COMPILED
 
-    /** Layer placement actually used by the last successful load. */
-    var activeGpuLayers: Int = 0
-        private set
+    var activeGpuLayers: Int = 0; private set
+    var activeContext: Int = 0; private set
+    var backendList: String = "unknown"; private set
+
+    fun init() {
+        if (libraryError != null) return
+        nativeInit()
+        backendList = runCatching { nativeBackends() }.getOrDefault("unknown")
+    }
+
+    fun supportsGpu(): Boolean =
+        libraryError == null && runCatching { nativeSupportsGpu() }.getOrDefault(false)
 
     /**
-     * Loads [path] with the chosen [backend]. Frees any model already open.
-     *
-     * CPU     -> 0 GPU layers
-     * GPU     -> every transformer layer offloaded to Vulkan
-     * CPU_GPU -> half the layers on GPU, half on CPU
-     *
-     * If a GPU mode fails to load (driver/VRAM limits), it retries on CPU so the
-     * app stays usable instead of leaving the user with a dead screen.
+     * Loads [path] for [backend]. Tries, in order:
+     *   1. the requested placement at 2048 context,
+     *   2. the same placement at 1024 context,
+     *   3. pure CPU at 1024 context (only when GPU was requested).
      */
-    fun load(path: String, backend: Backend, nCtx: Int = 4096): Boolean {
+    fun load(path: String, backend: Backend, threads: Int): LoadResult {
+        libraryError?.let {
+            return LoadResult(false, 0, 0, "", "Native library missing: $it", false)
+        }
         unload()
-        val layers = nativeLayerCount(path).let { if (it <= 0) 999 else it }
-        val requested = when {
-            !vulkanCompiled         -> 0
-            backend == Backend.CPU  -> 0
-            backend == Backend.GPU  -> layers
-            else                    -> layers / 2
-        }
-        val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 8)
 
-        handle = nativeLoadModel(path, requested, nCtx, threads)
-        if (handle != 0L) { activeGpuLayers = requested; return true }
-
-        if (requested > 0) {
-            handle = nativeLoadModel(path, 0, nCtx, threads)
-            if (handle != 0L) { activeGpuLayers = 0; return true }
+        val layers = nativeLayerCount(path)
+        if (layers < 0) {
+            return LoadResult(false, 0, 0, "", nativeLastError(), false)
         }
-        return false
+        val nLayer = if (layers == 0) 32 else layers
+
+        val wanted = when (backend) {
+            Backend.CPU -> 0
+            Backend.GPU -> nLayer + 1          // llama.cpp clamps to the real count
+            Backend.CPU_GPU -> nLayer / 2
+        }
+
+        data class Attempt(val gpu: Int, val ctx: Int, val batch: Int)
+
+        val attempts = buildList {
+            add(Attempt(wanted, 2048, 256))
+            add(Attempt(wanted, 1024, 128))
+            if (wanted > 0) add(Attempt(0, 1024, 128))
+        }
+
+        var lastError = ""
+        for (a in attempts) {
+            val h = nativeLoadModel(path, a.gpu, a.ctx, threads, a.batch)
+            if (h != 0L) {
+                handle = h
+                activeGpuLayers = a.gpu
+                activeContext = a.ctx
+                return LoadResult(
+                    ok = true,
+                    gpuLayers = a.gpu,
+                    contextSize = a.ctx,
+                    info = nativeModelInfo(h),
+                    error = "",
+                    fellBackToCpu = wanted > 0 && a.gpu == 0
+                )
+            }
+            lastError = nativeLastError()
+        }
+        return LoadResult(false, 0, 0, "", lastError, false)
     }
 
     fun unload() {
         if (handle != 0L) { nativeFree(handle); handle = 0L }
+        activeGpuLayers = 0
+        activeContext = 0
     }
 
     fun stop() { if (handle != 0L) nativeStop(handle) }
 
-    /**
-     * Formats [messages] with the model's own chat template from GGUF metadata.
-     * Falls back to ChatML when the model ships no template.
-     */
-    fun formatPrompt(messages: List<Pair<String, String>>): String {
+    /** Formats the conversation with the model's own chat template. */
+    fun formatPrompt(history: List<Pair<String, String>>): String {
         if (handle == 0L) return ""
-        val roles = messages.map { it.first }.toTypedArray()
-        val contents = messages.map { it.second }.toTypedArray()
-        val applied = runCatching { nativeApplyTemplate(handle, roles, contents) }.getOrDefault("")
-        if (applied.isNotEmpty()) return applied
-        return buildString {
-            for ((role, text) in messages) append("<|im_start|>$role\n$text<|im_end|>\n")
-            append("<|im_start|>assistant\n")
-        }
+        return nativeApplyTemplate(
+            handle,
+            history.map { it.first }.toTypedArray(),
+            history.map { it.second }.toTypedArray()
+        )
     }
 
-    /** Streams the reply token by token, off the main thread. */
-    fun generate(prompt: String): Flow<String> = flow {
+    fun generate(prompt: String, maxTokens: Int = 1024): Flow<String> = flow {
         if (handle == 0L) return@flow
-        if (nativeStart(handle, prompt) <= 0) return@flow
+        if (nativeStart(handle, prompt, maxTokens) < 0) return@flow
         while (true) {
             val piece = nativeNext(handle) ?: break
             if (piece.isNotEmpty()) emit(piece)

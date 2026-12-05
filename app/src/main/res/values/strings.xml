@@ -1,3 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">GGUF Lite</string>
+    <string name="app_name">LocalMind</string>
+    <string name="app_subtitle">Private, on-device AI</string>
+    <string name="action_choose_model">Choose model</string>
+    <string name="hint_message">Message the model</string>
+    <string name="action_send">Send</string>
+    <string name="action_stop">Stop</string>
+    <string name="model_card_placeholder">No model loaded. Tap here for diagnostics.</string>
+    <string name="diagnostics_title">Diagnostics</string>
+    <string name="diagnostics_copy">Copy</string>
+    <string name="diagnostics_close">Close</string>
+    <string name="load_failed_title">Could not load this model</string>
+    <string name="load_falling_back_cpu">GPU unavailable on this device, running on CPU.</string>
+    <string name="engine_error_title">Engine failed to start</string>
+    <string name="copied">Copied</string>
 </resources>

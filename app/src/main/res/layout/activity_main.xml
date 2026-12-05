@@ -2,22 +2,23 @@
 <androidx.constraintlayout.widget.ConstraintLayout
     xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
+    xmlns:tools="http://schemas.android.com/tools"
     android:id="@+id/root"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:fitsSystemWindows="true"
-    android:background="?android:colorBackground">
+    android:background="@color/surface">
 
     <com.google.android.material.appbar.MaterialToolbar
         android:id="@+id/toolbar"
         android:layout_width="0dp"
         android:layout_height="?attr/actionBarSize"
+        app:title="@string/app_name"
+        app:subtitle="@string/app_subtitle"
+        app:titleTextAppearance="@style/TextAppearance.Material3.TitleLarge"
+        app:subtitleTextAppearance="@style/TextAppearance.Material3.BodySmall"
         app:layout_constraintTop_toTopOf="parent"
         app:layout_constraintStart_toStartOf="parent"
-        app:layout_constraintEnd_toEndOf="parent"
-        app:title="GGUF Lite"
-        app:subtitle="Private, on-device AI"
-        app:titleCentered="false" />
+        app:layout_constraintEnd_toEndOf="parent" />
 
     <com.google.android.material.card.MaterialCardView
         android:id="@+id/modelCard"
@@ -26,10 +27,13 @@
         android:layout_marginStart="12dp"
         android:layout_marginEnd="12dp"
         android:layout_marginTop="6dp"
-        app:cardCornerRadius="16dp"
+        android:clickable="true"
+        android:focusable="true"
+        android:foreground="?attr/selectableItemBackground"
+        app:cardCornerRadius="20dp"
         app:cardElevation="0dp"
         app:strokeWidth="1dp"
-        app:strokeColor="#2A6B3FE7"
+        app:strokeColor="@color/outline"
         app:layout_constraintTop_toBottomOf="@id/toolbar"
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintEnd_toEndOf="parent">
@@ -38,12 +42,13 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:orientation="vertical"
-            android:padding="10dp">
+            android:padding="12dp">
 
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:orientation="horizontal"
+                android:baselineAligned="false"
                 android:gravity="center_vertical">
 
                 <com.google.android.material.button.MaterialButton
@@ -54,7 +59,7 @@
                     android:minWidth="0dp"
                     android:insetTop="0dp"
                     android:insetBottom="0dp"
-                    android:text="Choose model" />
+                    android:text="@string/action_choose_model" />
 
                 <Spinner
                     android:id="@+id/spinnerBackend"
@@ -63,6 +68,7 @@
                     android:layout_marginStart="8dp"
                     android:layout_weight="1"
                     android:background="?attr/selectableItemBackground"
+                    android:contentDescription="Accelerator"
                     android:paddingStart="12dp"
                     android:paddingEnd="8dp" />
             </LinearLayout>
@@ -71,12 +77,23 @@
                 android:id="@+id/tvModel"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="6dp"
+                android:layout_marginTop="8dp"
                 android:ellipsize="end"
                 android:maxLines="2"
-                android:text="No model loaded · tap here for diagnostics"
-                android:textColor="?android:attr/textColorSecondary"
-                android:textSize="12sp" />
+                android:text="@string/model_card_placeholder"
+                android:textAppearance="@style/TextAppearance.Material3.BodySmall"
+                android:textColor="@color/on_surface_variant" />
+
+            <TextView
+                android:id="@+id/tvStats"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:ellipsize="end"
+                android:maxLines="1"
+                android:textAppearance="@style/TextAppearance.Material3.LabelSmall"
+                android:textColor="@color/on_surface_variant"
+                tools:text="24 tokens \u00b7 18.4 tok/s" />
         </LinearLayout>
     </com.google.android.material.card.MaterialCardView>
 
@@ -90,15 +107,24 @@
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintEnd_toEndOf="parent" />
 
-    <!-- This card is constrained to the parent's bottom. With adjustResize, Android
-         moves that bottom above the keyboard, so the input can never be hidden. -->
+    <!--
+      The composer is constrained to the parent's bottom. MainActivity installs
+      an OnApplyWindowInsetsListener that adds the IME inset to the bottom
+      padding of the root, which reliably lifts this card above the keyboard on
+      every supported API level, including Android 15 edge-to-edge.
+    -->
     <com.google.android.material.card.MaterialCardView
         android:id="@+id/composerCard"
         android:layout_width="0dp"
         android:layout_height="wrap_content"
-        android:layout_margin="8dp"
-        app:cardCornerRadius="22dp"
-        app:cardElevation="3dp"
+        android:layout_marginStart="8dp"
+        android:layout_marginTop="6dp"
+        android:layout_marginEnd="8dp"
+        android:layout_marginBottom="8dp"
+        app:cardCornerRadius="24dp"
+        app:cardElevation="2dp"
+        app:strokeWidth="1dp"
+        app:strokeColor="@color/outline"
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintBottom_toBottomOf="parent">
@@ -106,10 +132,10 @@
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:minHeight="60dp"
+            android:minHeight="64dp"
             android:gravity="bottom"
             android:orientation="horizontal"
-            android:paddingStart="14dp"
+            android:paddingStart="16dp"
             android:paddingTop="6dp"
             android:paddingEnd="6dp"
             android:paddingBottom="6dp">
@@ -121,37 +147,43 @@
                 android:layout_weight="1"
                 android:background="@android:color/transparent"
                 android:gravity="top|start"
-                android:hint="Message the model"
+                android:hint="@string/hint_message"
                 android:imeOptions="actionSend|flagNoExtractUi"
+                android:importantForAutofill="no"
                 android:inputType="textCapSentences|textMultiLine"
-                android:maxLines="5"
+                android:maxLines="6"
                 android:minHeight="48dp"
                 android:paddingTop="12dp"
                 android:paddingBottom="8dp"
-                android:textSize="16sp" />
+                android:textAppearance="@style/TextAppearance.Material3.BodyLarge" />
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btnStop"
-                style="@style/Widget.Material3.Button.OutlinedButton"
-                android:layout_width="wrap_content"
+                style="@style/Widget.Material3.Button.IconButton.Outlined"
+                android:layout_width="48dp"
                 android:layout_height="48dp"
                 android:layout_marginStart="4dp"
-                android:minWidth="56dp"
                 android:insetTop="0dp"
                 android:insetBottom="0dp"
                 android:enabled="false"
-                android:text="Stop" />
+                app:icon="@drawable/ic_stop"
+                app:iconGravity="textStart"
+                app:iconPadding="0dp"
+                android:contentDescription="@string/action_stop" />
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btnSend"
-                android:layout_width="wrap_content"
+                style="@style/Widget.Material3.Button.IconButton.Filled"
+                android:layout_width="48dp"
                 android:layout_height="48dp"
                 android:layout_marginStart="4dp"
-                android:minWidth="56dp"
                 android:insetTop="0dp"
                 android:insetBottom="0dp"
                 android:enabled="false"
-                android:text="Send" />
+                app:icon="@drawable/ic_send"
+                app:iconGravity="textStart"
+                app:iconPadding="0dp"
+                android:contentDescription="@string/action_send" />
         </LinearLayout>
     </com.google.android.material.card.MaterialCardView>
 

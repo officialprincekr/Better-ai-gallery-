@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="brand">#6B3FE7</color>
+    <color name="brand_on">#FFFFFF</color>
+    <color name="surface">#F7F7FB</color>
+    <color name="surface_variant">#EDEBF5</color>
+    <color name="outline">#CCC7DD</color>
+    <color name="on_surface">#1F2328</color>
+    <color name="on_surface_variant">#57606A</color>
+    <color name="user_bubble">#ECE7FF</color>
+    <color name="assistant_bubble">#FFFFFF</color>
+</resources>

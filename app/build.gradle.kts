@@ -6,23 +6,27 @@ plugins {
 val enableVulkan = (project.findProperty("enableVulkan")?.toString() ?: "false").toBoolean()
 val vulkanGlslc = project.findProperty("vulkanGlslc")?.toString()?.takeIf { it.isNotBlank() }
 val vulkanIncludeDir = project.findProperty("vulkanIncludeDir")?.toString()?.takeIf { it.isNotBlank() }
+val abisProp = project.findProperty("abis")?.toString()?.takeIf { it.isNotBlank() }
+    ?: if (enableVulkan) "arm64-v8a" else "arm64-v8a,x86_64"
+val abiList = abisProp.split(",").map { it.trim() }.filter { it.isNotEmpty() }
 
 android {
-    namespace = "com.orimind.gguflite"
+    namespace = "com.localmind.app"
     compileSdk = 35
     ndkVersion = "27.2.12479018"
 
     defaultConfig {
-        applicationId = "com.orimind.gguflite"
+        applicationId = "com.localmind.app"
         minSdk = 26
-        // Android 15 edge-to-edge enforcement interferes with adjustResize. Target 34
-        // until the UI migrates to edge-to-edge insets; Android 8+ still installs it.
-        targetSdk = 34
-        versionCode = 5
-        versionName = "1.1.0"
-        buildConfigField("boolean", "VULKAN_COMPILED", enableVulkan.toString())
+        targetSdk = 35
+        versionCode = 200
+        versionName = "2.0.0"
 
-        ndk { abiFilters += listOf("arm64-v8a") }
+        buildConfigField("boolean", "VULKAN_COMPILED", enableVulkan.toString())
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        ndk { abiFilters.clear(); abiFilters += abiList }
+
         externalNativeBuild {
             cmake {
                 val args = mutableListOf(
@@ -38,8 +42,6 @@ android {
                     "-DLLAMA_BUILD_EXAMPLES=OFF",
                     "-DLLAMA_BUILD_TESTS=OFF",
                     "-DLLAMA_BUILD_SERVER=OFF",
-                    // Static STL removes a common Android linker failure:
-                    // libgguflite.so no longer depends on libc++_shared.so.
                     "-DANDROID_STL=c++_static",
                     "-DCMAKE_BUILD_TYPE=Release"
                 )
@@ -85,4 +87,9 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.webkit:webkit:1.12.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("androidx.test:core:1.6.1")
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
+    androidTestImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
 }

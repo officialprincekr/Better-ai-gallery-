@@ -3,8 +3,6 @@ name: Build Android APK
 on:
   push:
     branches: [ "main" ]
-  pull_request:
-    branches: [ "main" ]
   workflow_dispatch:
     inputs:
       enable_vulkan:
@@ -26,25 +24,31 @@ jobs:
     timeout-minutes: 150
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
 
-      - uses: android-actions/setup-android@v3
-        with:
-          accept-license: true
-
+      # The ubuntu runner already ships the Android SDK. We call its sdkmanager
+      # directly instead of the setup-android action (that action failed in run #26).
       - name: Install Android SDK components
         run: |
-          sdkmanager --install \
+          set +o pipefail
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          echo "Android SDK: $SDK"
+          SDKM="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKM" ] || SDKM="$(ls -d $SDK/cmdline-tools/*/bin/sdkmanager | head -1)"
+          echo "Using $SDKM"
+          yes | "$SDKM" --licenses > /tmp/lic.log 2>&1 || true
+          "$SDKM" --install \
             "platforms;android-35" \
             "build-tools;35.0.0" \
             "ndk;${NDK_VER}" \
-            "cmake;3.22.1" > /tmp/sdk.log 2>&1 || { tail -50 /tmp/sdk.log; exit 1; }
-          ls "$ANDROID_HOME/ndk"
+            "cmake;3.22.1" > /tmp/sdk.log 2>&1 || { tail -60 /tmp/sdk.log; exit 1; }
+          ls "$SDK/ndk"
+          echo "sdk.dir=$SDK" > local.properties
 
       - name: Clone llama.cpp @ ${{ env.LLAMA_TAG }}
         run: |
@@ -61,12 +65,9 @@ jobs:
         run: |
           WANT="${{ github.event.inputs.enable_vulkan }}"
           [ -z "$WANT" ] && WANT=true
-          GLSLC=""
-          for C in "$ANDROID_HOME/ndk/${NDK_VER}/shader-tools/linux-x86_64/glslc" \
-                   "$ANDROID_SDK_ROOT/ndk/${NDK_VER}/shader-tools/linux-x86_64/glslc"; do
-            if [ -x "$C" ]; then GLSLC="$C"; break; fi
-          done
-          if [ "$WANT" = "true" ] && [ -n "$GLSLC" ] && \
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          GLSLC="$SDK/ndk/${NDK_VER}/shader-tools/linux-x86_64/glslc"
+          if [ "$WANT" = "true" ] && [ -x "$GLSLC" ] && \
              git clone --depth 1 --branch v1.3.275 \
                https://github.com/KhronosGroup/Vulkan-Headers /tmp/vkh; then
             echo "enable=true" >> "$GITHUB_OUTPUT"
@@ -103,6 +104,14 @@ jobs:
             gradle :app:assembleDebug --no-daemon --stacktrace -PenableVulkan=false
           fi
           echo "mode=$MODE" >> "$GITHUB_OUTPUT"
+
+      - name: Verify APK contents
+        run: |
+          APK=app/build/outputs/apk/debug/app-debug.apk
+          test -f "$APK"
+          unzip -l "$APK" | grep -E "lib/arm64-v8a/libgguflite.so"
+          unzip -l "$APK" | grep -E "assets/katex/katex.min.js"
+          unzip -l "$APK" | grep -E "assets/chat.html"
 
       - name: Rename APK and checksum
         run: |

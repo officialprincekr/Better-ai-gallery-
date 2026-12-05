@@ -67,6 +67,8 @@ Java_com_orimind_gguflite_LlamaBridge_nativeInit(JNIEnv *, jobject) {
     }, nullptr);
 }
 
+// Reads <arch>.block_count from GGUF metadata without loading weights.
+// Type-checked so an unusual GGUF can never trip a ggml assert (which would crash the app).
 extern "C" JNIEXPORT jint JNICALL
 Java_com_orimind_gguflite_LlamaBridge_nativeLayerCount(JNIEnv *env, jobject, jstring jpath) {
     const char *path = env->GetStringUTFChars(jpath, nullptr);
@@ -77,10 +79,19 @@ Java_com_orimind_gguflite_LlamaBridge_nativeLayerCount(JNIEnv *env, jobject, jst
     int n_layer = -1;
     if (gg) {
         auto ai = gguf_find_key(gg, "general.architecture");
-        if (ai >= 0) {
+        if (ai >= 0 && gguf_get_kv_type(gg, ai) == GGUF_TYPE_STRING) {
             std::string key = std::string(gguf_get_val_str(gg, ai)) + ".block_count";
             auto ki = gguf_find_key(gg, key.c_str());
-            if (ki >= 0) n_layer = (int) gguf_get_val_u32(gg, ki);
+            if (ki >= 0) {
+                switch (gguf_get_kv_type(gg, ki)) {
+                    case GGUF_TYPE_UINT32: n_layer = (int) gguf_get_val_u32(gg, ki); break;
+                    case GGUF_TYPE_INT32:  n_layer = (int) gguf_get_val_i32(gg, ki); break;
+                    case GGUF_TYPE_UINT64: n_layer = (int) gguf_get_val_u64(gg, ki); break;
+                    case GGUF_TYPE_INT64:  n_layer = (int) gguf_get_val_i64(gg, ki); break;
+                    case GGUF_TYPE_UINT16: n_layer = (int) gguf_get_val_u16(gg, ki); break;
+                    default: break;
+                }
+            }
         }
         gguf_free(gg);
     }
@@ -138,7 +149,7 @@ Java_com_orimind_gguflite_LlamaBridge_nativeFree(JNIEnv *, jobject, jlong handle
 }
 
 // Apply the model's own chat template (Gemma, Llama 3, Qwen, Phi...) from GGUF metadata.
-// roles/contents are parallel arrays. Returns "" if the model has no usable template.
+// Returns "" if the model has no usable template (Kotlin then falls back to ChatML).
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_orimind_gguflite_LlamaBridge_nativeApplyTemplate(
         JNIEnv *env, jobject, jlong handle, jobjectArray jroles, jobjectArray jcontents) {

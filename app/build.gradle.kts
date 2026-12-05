@@ -16,14 +16,16 @@ android {
         applicationId = "com.orimind.gguflite"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.0.0"
+        versionCode = 4
+        versionName = "1.0.1"
         buildConfigField("boolean", "VULKAN_COMPILED", enableVulkan.toString())
         ndk { abiFilters += listOf("arm64-v8a") }
         externalNativeBuild {
             cmake {
                 val args = mutableListOf(
                     "-DGGML_VULKAN=${if (enableVulkan) "ON" else "OFF"}",
+                    // Portable arm64 build: runs on every 64-bit Android 8+ phone
+                    "-DGGML_NATIVE=OFF",
                     "-DGGML_OPENMP=OFF",
                     "-DGGML_BACKEND_DL=OFF",
                     "-DBUILD_SHARED_LIBS=OFF",

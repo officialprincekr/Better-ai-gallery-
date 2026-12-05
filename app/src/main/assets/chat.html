@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="katex/katex.min.css">
+<script src="katex/katex.min.js"></script>
+<script src="katex/auto-render.min.js"></script>
+<script src="marked.min.js"></script>
+<script src="purify.min.js"></script>
+<style>
+  body { font-family:Roboto,sans-serif; margin:0; padding:10px; background:#f7f7fb; color:#1f2328; font-size:15px; }
+  .msg { border-radius:14px; padding:28px 12px 10px; margin:8px 0; position:relative; overflow-wrap:anywhere; }
+  .user { background:#ece7ff; border:1px solid #d6ccff; }
+  .assistant { background:#fff; border:1px solid #e4e6eb; }
+  .role { position:absolute; top:7px; left:12px; font-size:11px; opacity:.55; text-transform:uppercase; }
+  .copybar { position:absolute; top:5px; right:8px; }
+  .cbtn { font-size:11px; background:#f0f1f4; color:#57606a; border:none; border-radius:6px; padding:3px 8px; }
+  .cbtn:active { background:#6b3fe7; color:#fff; }
+  pre { background:#f3f4f6; padding:8px; border-radius:8px; overflow-x:auto; }
+  code { font-family:monospace; }
+  .katex-display { overflow-x:auto; overflow-y:hidden; padding:4px 0; }
+  .texbtn { font-size:10px; color:#6b3fe7; background:none; border:none; padding:0 2px; opacity:.75; }
+  .empty { color:#8b949e; text-align:center; margin-top:40%; font-size:14px; }
+</style>
+</head>
+<body>
+<div id="chat"><div class="empty" id="empty">Import a .gguf model and start chatting.<br>Math renders as real equations.</div></div>
+<script>
+const chat = document.getElementById('chat');
+const sources = [];
+
+function copy(t){ if (window.Android) Android.copyText(t); else navigator.clipboard.writeText(t); }
+
+function renderMath(el){
+  if (!window.renderMathInElement) return;
+  renderMathInElement(el, {
+    delimiters:[
+      {left:"$$", right:"$$", display:true},
+      {left:"\\[", right:"\\]", display:true},
+      {left:"\\(", right:"\\)", display:false},
+      {left:"$", right:"$", display:false}
+    ],
+    throwOnError:false
+  });
+  el.querySelectorAll('.katex').forEach(k => {
+    if (k.closest('.katex-display') && k.parentElement.classList.contains('katex-display') === false) {}
+    if (k.dataset.wired) return;
+    const ann = k.querySelector('annotation');
+    const tex = ann ? ann.textContent : '';
+    const btn = document.createElement('button');
+    btn.className = 'texbtn';
+    btn.textContent = 'copy LaTeX';
+    btn.onclick = () => copy(tex);
+    k.dataset.wired = '1';
+    (k.closest('.katex-display') || k).after(btn);
+  });
+}
+
+// Protect math from the markdown parser so underscores and backslashes survive.
+function protectMath(md){
+  const store = [];
+  const keep = m => { store.push(m); return '@@MATH' + (store.length - 1) + '@@'; };
+  md = md.replace(/\$\$[\s\S]+?\$\$/g, keep)
+         .replace(/\\\[[\s\S]+?\\\]/g, keep)
+         .replace(/\\\([\s\S]+?\\\)/g, keep)
+         .replace(/\$[^\$\n]+?\$/g, keep);
+  return { md, store };
+}
+
+function render(md){
+  const p = protectMath(md || '');
+  let html = window.marked ? marked.parse(p.md) : p.md;
+  html = html.replace(/@@MATH(\d+)@@/g, (_, i) =>
+    p.store[+i].replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'));
+  return window.DOMPurify ? DOMPurify.sanitize(html) : html;
+}
+
+function addCodeCopy(el){
+  el.querySelectorAll('pre').forEach(pre => {
+    if (pre.dataset.wired) return;
+    const b = document.createElement('button');
+    b.className = 'cbtn'; b.textContent = 'Copy code';
+    b.style.cssText = 'float:right';
+    b.onclick = () => copy(pre.innerText.replace(/^Copy code/, ''));
+    pre.prepend(b); pre.dataset.wired = '1';
+  });
+}
+
+function fill(body, md){
+  body.innerHTML = render(md);
+  renderMath(body);
+  addCodeCopy(body);
+}
+
+function addMessage(role, md){
+  const e = document.getElementById('empty'); if (e) e.remove();
+  const idx = sources.length; sources.push(md);
+  const div = document.createElement('div');
+  div.className = 'msg ' + role;
+  div.innerHTML = '<div class="role">' + (role === 'user' ? 'You' : 'Model') + '</div>' +
+    '<div class="copybar"><button class="cbtn" onclick="copy(sources[' + idx + '])">Copy</button></div>' +
+    '<div class="body"></div>';
+  fill(div.querySelector('.body'), md);
+  chat.appendChild(div);
+  window.scrollTo(0, document.body.scrollHeight);
+}
+
+function updateLast(md){
+  const idx = sources.length - 1; if (idx < 0) return;
+  sources[idx] = md;
+  const nodes = chat.querySelectorAll('.msg');
+  fill(nodes[nodes.length - 1].querySelector('.body'), md);
+  window.scrollTo(0, document.body.scrollHeight);
+}
+</script>
+</body>
+</html>

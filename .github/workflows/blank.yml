@@ -3,6 +3,8 @@ name: Build Android APK
 on:
   push:
     branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
   workflow_dispatch:
     inputs:
       enable_vulkan:
@@ -24,106 +26,90 @@ jobs:
     timeout-minutes: 150
 
     steps:
-      # ── 1. Checkout ────────────────────────────────────────────────────────
       - uses: actions/checkout@v4
-        with:
-          submodules: false   # we clone llama.cpp explicitly below
 
-      # ── 2. Java ────────────────────────────────────────────────────────────
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      # ── 3. Android SDK ─────────────────────────────────────────────────────
+      - uses: android-actions/setup-android@v3
+        with:
+          accept-license: true
+
       - name: Install Android SDK components
         run: |
-          yes | $ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager \
+          sdkmanager --install \
             "platforms;android-35" \
             "build-tools;35.0.0" \
-            "ndk;$NDK_VER" \
-            "cmake;3.22.1" 2>/dev/null | tail -5
+            "ndk;${NDK_VER}" \
+            "cmake;3.22.1" > /tmp/sdk.log 2>&1 || { tail -50 /tmp/sdk.log; exit 1; }
+          ls "$ANDROID_HOME/ndk"
 
-      # ── 4. llama.cpp (pinned tag, no history) ──────────────────────────────
       - name: Clone llama.cpp @ ${{ env.LLAMA_TAG }}
         run: |
           rm -rf app/src/main/cpp/llama.cpp
           git clone --depth 1 --branch "$LLAMA_TAG" \
-            https://github.com/ggml-org/llama.cpp \
-            app/src/main/cpp/llama.cpp
-          test -f app/src/main/cpp/llama.cpp/CMakeLists.txt || \
-            { echo "llama.cpp clone failed"; exit 1; }
+            https://github.com/ggml-org/llama.cpp app/src/main/cpp/llama.cpp
+          test -f app/src/main/cpp/llama.cpp/CMakeLists.txt
 
-      # ── 5. KaTeX + marked + DOMPurify (offline assets) ────────────────────
       - name: Bundle offline web assets (KaTeX, marked, DOMPurify)
         run: bash fetch_web_assets.sh
 
-      # ── 6. Vulkan headers (for the GPU backend) ────────────────────────────
-      - name: Prepare Vulkan headers
+      - name: Prepare Vulkan
         id: vk
         run: |
           WANT="${{ github.event.inputs.enable_vulkan }}"
           [ -z "$WANT" ] && WANT=true
-
-          # glslc ships with the NDK shader-tools
-          GLSLC="$ANDROID_SDK_ROOT/ndk/$NDK_VER/shader-tools/linux-x86_64/glslc"
-
-          if [ "$WANT" = "true" ] && [ -x "$GLSLC" ]; then
-            git clone --depth 1 --branch sdk-1.3.275 \
-              https://github.com/KhronosGroup/Vulkan-Headers /tmp/vkh
-            echo "enable=true"  >> "$GITHUB_OUTPUT"
+          GLSLC=""
+          for C in "$ANDROID_HOME/ndk/${NDK_VER}/shader-tools/linux-x86_64/glslc" \
+                   "$ANDROID_SDK_ROOT/ndk/${NDK_VER}/shader-tools/linux-x86_64/glslc"; do
+            if [ -x "$C" ]; then GLSLC="$C"; break; fi
+          done
+          if [ "$WANT" = "true" ] && [ -n "$GLSLC" ] && \
+             git clone --depth 1 --branch v1.3.275 \
+               https://github.com/KhronosGroup/Vulkan-Headers /tmp/vkh; then
+            echo "enable=true" >> "$GITHUB_OUTPUT"
             echo "glslc=$GLSLC" >> "$GITHUB_OUTPUT"
             echo "inc=/tmp/vkh/include" >> "$GITHUB_OUTPUT"
           else
             echo "enable=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::Vulkan glslc not found; will build CPU-only"
+            echo "::notice::Vulkan prerequisites missing; building CPU-only"
           fi
 
-      # ── 7. Gradle wrapper ──────────────────────────────────────────────────
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
 
-      # ── 8. Build: GPU first, automatic CPU fallback ────────────────────────
-      - name: Build APK
+      - name: Build APK (GPU first, CPU fallback)
         id: build
         run: |
           set +e
           MODE=cpu
-
           if [ "${{ steps.vk.outputs.enable }}" = "true" ]; then
             echo "=== Attempting Vulkan (GPU) build ==="
             gradle :app:assembleDebug --no-daemon --stacktrace \
               -PenableVulkan=true \
               "-PvulkanGlslc=${{ steps.vk.outputs.glslc }}" \
               "-PvulkanIncludeDir=${{ steps.vk.outputs.inc }}"
-            if [ $? -eq 0 ]; then
-              MODE=gpu
-              echo "=== Vulkan build succeeded ==="
-            else
-              echo "::warning::Vulkan build failed — falling back to CPU-only"
+            if [ $? -eq 0 ]; then MODE=gpu; else
+              echo "::warning::Vulkan build failed, building CPU-only APK"
               rm -rf app/.cxx app/build
             fi
           fi
-
           if [ "$MODE" = "cpu" ]; then
             set -e
             echo "=== Building CPU-only APK ==="
-            gradle :app:assembleDebug --no-daemon --stacktrace \
-              -PenableVulkan=false
+            gradle :app:assembleDebug --no-daemon --stacktrace -PenableVulkan=false
           fi
-
           echo "mode=$MODE" >> "$GITHUB_OUTPUT"
 
-      # ── 9. Rename + checksum ───────────────────────────────────────────────
-      - name: Rename APK and generate SHA-256
+      - name: Rename APK and checksum
         run: |
-          OUT=app/build/outputs/apk/debug
-          cd "$OUT"
+          cd app/build/outputs/apk/debug
           mv app-debug.apk "GGUF-Lite-${{ steps.build.outputs.mode }}.apk"
           sha256sum *.apk | tee SHA256SUMS.txt
 
-      # ── 10. Upload artifact ────────────────────────────────────────────────
       - uses: actions/upload-artifact@v4
         with:
           name: gguf-lite-apk

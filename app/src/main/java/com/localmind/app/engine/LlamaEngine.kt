@@ -6,7 +6,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 
-/** Where to run the model's transformer layers. */
+/** Where the model's transformer layers run. */
 enum class Accelerator { CPU, GPU, CPU_GPU }
 
 /** Outcome of a load attempt, detailed enough for the diagnostics sheet. */
@@ -19,10 +19,14 @@ data class LoadResult(
     val fellBackToCpu: Boolean,
 )
 
+data class Turn(val role: String, val content: String)
+
 /**
- * Thin Kotlin wrapper over the llama.cpp JNI bridge. Native methods are bound
- * by [JNI_OnLoad] with RegisterNatives, so the signatures here must match
- * kMethods in llama-jni.cpp exactly.
+ * Kotlin side of the llama.cpp bridge.
+ *
+ * Every method below is bound by RegisterNatives in JNI_OnLoad. The native
+ * table and this class must stay in exact agreement: one missing declaration
+ * fails registration and makes the entire library unloadable.
  */
 class LlamaEngine {
 
@@ -39,6 +43,10 @@ class LlamaEngine {
                 t.message ?: t.toString()
             }
         }
+
+        /** llama.cpp's own guidance: leave headroom, never use every core. */
+        fun recommendedThreads(): Int =
+            (Runtime.getRuntime().availableProcessors() - 2).coerceIn(2, 4)
     }
 
     private var handle: Long = 0L
@@ -48,10 +56,15 @@ class LlamaEngine {
     private external fun nativeBackends(): String
     private external fun nativeSupportsGpu(): Boolean
     private external fun nativeLayerCount(path: String): Int
-    private external fun nativeLoad(path: String, gpuLayers: Int, nCtx: Int, nThreads: Int, nBatch: Int): Long
+    private external fun nativeProbe(path: String): String
+    private external fun nativeLoad(
+        path: String, gpuLayers: Int, nCtx: Int, nThreads: Int, nBatch: Int, useMmap: Boolean,
+    ): Long
     private external fun nativeFree(handle: Long)
     private external fun nativeModelInfo(handle: Long): String
-    private external fun nativeApplyTemplate(handle: Long, roles: Array<String>, contents: Array<String>): String
+    private external fun nativeApplyTemplate(
+        handle: Long, roles: Array<String>, contents: Array<String>,
+    ): String
     private external fun nativeStart(handle: Long, prompt: String, nPredict: Int): Int
     private external fun nativeNext(handle: Long): String?
     private external fun nativeStop(handle: Long)
@@ -62,6 +75,9 @@ class LlamaEngine {
     var backendList: String = "unknown"; private set
     var activeGpuLayers: Int = 0; private set
     var activeContext: Int = 0; private set
+    var activeThreads: Int = 0; private set
+    var activeMmap: Boolean = true; private set
+    var lastProbe: String = ""; private set
 
     fun init() {
         if (loadError != null) return
@@ -73,42 +89,59 @@ class LlamaEngine {
         loadError == null && runCatching { nativeSupportsGpu() }.getOrDefault(false)
 
     fun lastError(): String =
-        if (loadError != null) loadError!! else runCatching { nativeLastError() }.getOrDefault("")
+        loadError ?: runCatching { nativeLastError() }.getOrDefault("")
+
+    fun probe(path: String): String =
+        if (loadError != null) "" else runCatching { nativeProbe(path) }.getOrDefault("")
 
     /**
-     * Loads [path] for [accelerator], degrading gracefully:
-     *   1. requested placement at 2048 context,
-     *   2. requested placement at 1024 context,
-     *   3. pure CPU at 1024 context (only if a GPU placement was requested).
+     * Loads [path], degrading step by step rather than giving up at the first
+     * refusal. Each fallback targets a different real cause:
+     *   - a smaller context and batch, for a device that cannot spare the KV cache
+     *   - direct reads instead of mmap, for storage that refuses a large mapping
+     *   - CPU placement, for a GPU driver that rejects the model
      */
-    fun load(path: String, accelerator: Accelerator, threads: Int): LoadResult {
-        loadError?.let { return LoadResult(false, 0, 0, "", "Native library missing: $it", false) }
+    fun load(path: String, accelerator: Accelerator): LoadResult {
+        loadError?.let {
+            return LoadResult(false, 0, 0, "", "Inference library unavailable: $it", false)
+        }
         unload()
 
+        lastProbe = probe(path)
         val layers = nativeLayerCount(path)
-        if (layers < 0) return LoadResult(false, 0, 0, "", nativeLastError(), false)
+        if (layers < 0) {
+            return LoadResult(false, 0, 0, "", nativeLastError(), false)
+        }
         val nLayer = if (layers == 0) 32 else layers
-
         val wanted = when (accelerator) {
             Accelerator.CPU -> 0
-            Accelerator.GPU -> nLayer + 1   // llama.cpp clamps to the real count
-            Accelerator.CPU_GPU -> nLayer / 2
+            Accelerator.GPU -> nLayer + 1          // +1 also offloads the output layer
+            Accelerator.CPU_GPU -> (nLayer / 2).coerceAtLeast(1)
         }
+        val threads = recommendedThreads()
 
-        data class Attempt(val gpu: Int, val ctx: Int, val batch: Int)
+        data class Attempt(val gpu: Int, val ctx: Int, val batch: Int, val mmap: Boolean)
+
         val attempts = buildList {
-            add(Attempt(wanted, 2048, 256))
-            add(Attempt(wanted, 1024, 128))
-            if (wanted > 0) add(Attempt(0, 1024, 128))
-        }
+            add(Attempt(wanted, 2048, 256, true))
+            add(Attempt(wanted, 1024, 128, true))
+            add(Attempt(wanted, 1024, 128, false))
+            if (wanted > 0) {
+                add(Attempt(0, 2048, 256, true))
+                add(Attempt(0, 1024, 128, true))
+                add(Attempt(0, 1024, 128, false))
+            }
+        }.distinct()
 
-        var lastError = ""
+        val errors = linkedSetOf<String>()
         for (a in attempts) {
-            val h = nativeLoad(path, a.gpu, a.ctx, threads, a.batch)
+            val h = nativeLoad(path, a.gpu, a.ctx, threads, a.batch, a.mmap)
             if (h != 0L) {
                 handle = h
                 activeGpuLayers = a.gpu
                 activeContext = a.ctx
+                activeThreads = threads
+                activeMmap = a.mmap
                 return LoadResult(
                     ok = true,
                     gpuLayers = a.gpu,
@@ -118,29 +151,36 @@ class LlamaEngine {
                     fellBackToCpu = wanted > 0 && a.gpu == 0,
                 )
             }
-            lastError = nativeLastError()
+            val where = if (a.gpu > 0) "GPU x${a.gpu}" else "CPU"
+            val how = if (a.mmap) "mapped" else "direct read"
+            errors += "[$where, context ${a.ctx}, $how] " +
+                nativeLastError().ifBlank { "the engine gave no reason" }
         }
-        return LoadResult(false, 0, 0, "", lastError, false)
+        return LoadResult(false, 0, 0, "", errors.joinToString("\n\n"), false)
     }
 
     fun unload() {
-        if (handle != 0L) { nativeFree(handle); handle = 0L }
+        if (handle != 0L) {
+            nativeFree(handle)
+            handle = 0L
+        }
         activeGpuLayers = 0
         activeContext = 0
+        activeThreads = 0
+        activeMmap = true
     }
 
-    fun stop() { if (handle != 0L) nativeStop(handle) }
+    fun stop() {
+        if (handle != 0L) nativeStop(handle)
+    }
 
-    fun formatPrompt(history: List<Turn>): String {
-        if (handle == 0L) return ""
-        return nativeApplyTemplate(
+    fun formatPrompt(history: List<Turn>): String =
+        if (handle == 0L) "" else nativeApplyTemplate(
             handle,
             history.map { it.role }.toTypedArray(),
             history.map { it.content }.toTypedArray(),
         )
-    }
 
-    /** Streams reply text. [onFirstToken] fires once, for time-to-first-token. */
     fun generate(prompt: String, maxTokens: Int = 1024): Flow<String> = flow {
         if (handle == 0L) return@flow
         if (nativeStart(handle, prompt, maxTokens) < 0) return@flow
@@ -150,6 +190,3 @@ class LlamaEngine {
         }
     }.flowOn(Dispatchers.Default)
 }
-
-/** One message in the conversation. */
-data class Turn(val role: String, val content: String)

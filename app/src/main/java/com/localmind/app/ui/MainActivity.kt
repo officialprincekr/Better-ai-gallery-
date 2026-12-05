@@ -4,6 +4,7 @@ import android.app.ActivityManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -24,6 +25,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.updatePadding
 import androidx.lifecycle.lifecycleScope
 import com.localmind.app.BuildConfig
+import com.localmind.app.R
 import com.localmind.app.databinding.ActivityMainBinding
 import com.localmind.app.engine.Accelerator
 import com.localmind.app.engine.LlamaEngine
@@ -39,6 +41,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
+import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
 
@@ -68,29 +71,13 @@ class MainActivity : AppCompatActivity() {
         store = ModelStore(this)
         engine.init()
         LlamaEngine.loadError?.let {
-            b.tvModel.text = getString(com.localmind.app.R.string.engine_error_title)
-            alert(getString(com.localmind.app.R.string.engine_error_title),
-                "The inference library did not load:\n\n$it")
+            b.tvModel.text = getString(R.string.engine_error_title)
+            alert(getString(R.string.engine_error_title), "The inference library did not load:\n\n$it")
         }
 
-        b.spinnerBackend.adapter = ArrayAdapter(
-            this, android.R.layout.simple_spinner_dropdown_item,
-            listOf("CPU", "GPU", "CPU + GPU (balanced)")
-        ).also { it.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item) }
-
-        b.spinnerBackend.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
-                val picked = Accelerator.entries[pos]
-                if (picked == accelerator) return
-                accelerator = picked
-                if (picked != Accelerator.CPU && !engine.vulkanCompiled)
-                    toast("This build is CPU-only. Install the GPU APK for this mode.")
-                if (modelPath != null) reload()
-            }
-            override fun onNothingSelected(p: AdapterView<*>?) = Unit
-        }
-
+        setupAcceleratorSpinner()
         setupWebView()
+
         b.modelCard.setOnClickListener { showDiagnostics() }
         b.btnImport.setOnClickListener { picker.launch(arrayOf("*/*")) }
         b.btnSend.setOnClickListener { onSend() }
@@ -102,18 +89,40 @@ class MainActivity : AppCompatActivity() {
         store.lastModel()?.let { modelPath = it.absolutePath; reload() }
     }
 
-    // The one fix that makes the keyboard behave on every device: add the system
-    // bar and IME insets as padding on the root, so the composer (anchored to the
-    // root's bottom) always sits directly above the keyboard.
+    /**
+     * Adding the IME inset to the root's bottom padding is what keeps the
+     * composer above the keyboard. adjustResize alone is not dependable once
+     * the window draws edge to edge.
+     */
     private fun applyInsets() {
         ViewCompat.setOnApplyWindowInsetsListener(b.root) { view, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
             val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
-            view.updatePadding(
-                top = bars.top,
-                bottom = maxOf(bars.bottom, ime.bottom),
-            )
+            view.updatePadding(top = bars.top, bottom = maxOf(bars.bottom, ime.bottom))
             insets
+        }
+    }
+
+    private fun setupAcceleratorSpinner() {
+        // A CPU-only APK cannot honour the GPU entries. Offering them would
+        // promise something the installed binary cannot do.
+        val labels = if (engine.vulkanCompiled)
+            listOf("CPU", "GPU", "CPU + GPU (balanced)")
+        else
+            listOf("CPU")
+
+        b.spinnerBackend.adapter = ArrayAdapter(this, R.layout.item_spinner, labels)
+            .also { it.setDropDownViewResource(R.layout.item_spinner) }
+        b.spinnerBackend.isEnabled = labels.size > 1
+
+        b.spinnerBackend.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
+                val picked = Accelerator.entries[pos]
+                if (picked == accelerator) return
+                accelerator = picked
+                if (modelPath != null) reload()
+            }
+            override fun onNothingSelected(p: AdapterView<*>?) = Unit
         }
     }
 
@@ -121,13 +130,13 @@ class MainActivity : AppCompatActivity() {
         WebView.setWebContentsDebuggingEnabled(false)
         b.webChat.settings.javaScriptEnabled = true
         b.webChat.settings.allowFileAccess = true
-        b.webChat.setBackgroundColor(0xFFF7F7FB.toInt())
+        b.webChat.setBackgroundColor(Color.BLACK)
         b.webChat.addJavascriptInterface(object {
             @JavascriptInterface
             fun copyText(text: String) {
                 val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 cm.setPrimaryClip(ClipData.newPlainText("localmind", text))
-                runOnUiThread { toast(getString(com.localmind.app.R.string.copied)) }
+                runOnUiThread { toast(getString(R.string.copied)) }
             }
         }, "Android")
         b.webChat.loadUrl("file:///android_asset/chat.html")
@@ -136,45 +145,42 @@ class MainActivity : AppCompatActivity() {
     // ------------------------------------------------------------- model I/O
 
     private fun importModel(uri: Uri) {
-        b.tvModel.text = "Copying model into app storage..."
+        b.tvModel.text = getString(R.string.copying_model)
+        b.btnImport.isEnabled = false
         lifecycleScope.launch {
             val result = withContext(Dispatchers.IO) { store.import(uri) }
+            b.btnImport.isEnabled = true
             when (result) {
                 is ModelStore.ImportResult.Success -> {
                     modelPath = result.file.absolutePath
                     reload()
                 }
                 is ModelStore.ImportResult.NotEnoughSpace -> {
-                    b.tvModel.text = "Not enough free storage"
+                    b.tvModel.text = getString(R.string.import_failed)
                     alert("Not enough storage",
-                        "The model is ${fmt(result.needed)} but only ${fmt(result.free)} is free. " +
-                            "Free up space and try again.")
+                        "This model needs ${fmt(result.needed)} but only ${fmt(result.free)} is free.")
                 }
                 is ModelStore.ImportResult.Truncated -> {
-                    b.tvModel.text = "Import failed"
-                    alert("Import failed",
-                        "Only ${fmt(result.copied)} of ${fmt(result.expected)} copied.\n\n" +
-                            "Copy the .gguf to internal storage first, then import from there. " +
-                            "Cloud folders such as Drive often stop partway.")
+                    b.tvModel.text = getString(R.string.import_failed)
+                    alert("The copy stopped early",
+                        "Only ${fmt(result.copied)} of ${fmt(result.expected)} arrived.\n\n" +
+                            "Move the .gguf to this phone's internal storage, then import it from " +
+                            "there. Cloud folders such as Drive often stop partway.")
                 }
                 is ModelStore.ImportResult.Failed -> {
-                    b.tvModel.text = "Import failed"
-                    alert("Import failed", result.reason)
+                    b.tvModel.text = getString(R.string.import_failed)
+                    alert(getString(R.string.import_failed), result.reason)
                 }
             }
         }
-    }
-
-    private fun threadCount(): Int {
-        val cores = Runtime.getRuntime().availableProcessors()
-        return maxOf(2, minOf(4, cores - 2))
     }
 
     private fun reload() {
         val path = modelPath ?: return
         val want = accelerator
         val f = File(path)
-        b.tvModel.text = "Loading ${f.name} on ${want.label()}..."
+
+        b.tvModel.text = getString(R.string.loading_model, f.name, want.label())
         b.tvStats.text = ""
         b.btnSend.isEnabled = false
         b.btnImport.isEnabled = false
@@ -183,18 +189,19 @@ class MainActivity : AppCompatActivity() {
             engine.stop()
             genJob?.cancelAndJoin()
             loadMutex.withLock {
-                val r = withContext(Dispatchers.Default) { engine.load(path, want, threadCount()) }
+                val r = withContext(Dispatchers.Default) { engine.load(path, want) }
                 b.btnImport.isEnabled = true
                 b.btnSend.isEnabled = r.ok
                 diagnostics = buildDiagnostics(f, r)
                 b.tvModel.text = when {
-                    !r.ok -> "Could not load. Tap for details."
-                    r.fellBackToCpu -> "${f.name}  \u00b7  CPU (GPU unavailable here)"
-                    r.gpuLayers > 0 -> "${f.name}  \u00b7  ${want.label()}  \u00b7  ${r.gpuLayers} layers on GPU"
-                    else -> "${f.name}  \u00b7  CPU  \u00b7  ${threadCount()} threads"
+                    !r.ok -> getString(R.string.load_failed_short)
+                    r.gpuLayers > 0 ->
+                        "${f.name}  \u00b7  ${r.gpuLayers} layers on GPU  \u00b7  ctx ${r.contextSize}"
+                    else ->
+                        "${f.name}  \u00b7  CPU, ${engine.activeThreads} threads  \u00b7  ctx ${r.contextSize}"
                 }
-                if (!r.ok) alert(getString(com.localmind.app.R.string.load_failed_title), loadAdvice(f, r))
-                else if (r.fellBackToCpu) toast(getString(com.localmind.app.R.string.load_falling_back_cpu))
+                if (!r.ok) alert(getString(R.string.load_failed_title), loadAdvice(f, r))
+                else if (r.fellBackToCpu) toast(getString(R.string.load_falling_back_cpu))
             }
         }
     }
@@ -204,8 +211,8 @@ class MainActivity : AppCompatActivity() {
     private fun onSend() {
         val text = b.etInput.text.toString().trim()
         if (text.isEmpty()) return
-        if (genJob?.isActive == true) { toast("Still answering"); return }
-        if (!engine.isLoaded || loadMutex.isLocked) { toast("Model not ready"); return }
+        if (genJob?.isActive == true) { toast(getString(R.string.still_answering)); return }
+        if (!engine.isLoaded || loadMutex.isLocked) { toast(getString(R.string.model_not_ready)); return }
 
         b.etInput.setText("")
         history.add(Turn("user", text))
@@ -240,7 +247,7 @@ class MainActivity : AppCompatActivity() {
     private fun updateStats(tokens: Int, startedMs: Long) {
         val secs = (SystemClock.elapsedRealtime() - startedMs) / 1000.0
         val tps = if (secs > 0) tokens / secs else 0.0
-        b.tvStats.text = String.format("%d tokens  \u00b7  %.1f tok/s", tokens, tps)
+        b.tvStats.text = String.format(Locale.US, "%d tokens  \u00b7  %.1f per second", tokens, tps)
     }
 
     private fun addMessage(role: String, md: String) =
@@ -252,14 +259,35 @@ class MainActivity : AppCompatActivity() {
 
     // ------------------------------------------------------------- diagnostics
 
+    /**
+     * llama.cpp's own message leads. The suggestions that follow are filtered
+     * to the ones this failure and this device actually support, so the dialog
+     * stops listing causes that cannot apply.
+     */
     private fun loadAdvice(f: File, r: LoadResult): String = buildString {
-        append(r.error.ifBlank { "The engine refused the file." })
-        append("\n\nWhat usually fixes it:\n")
-        append("1. Use a small model first: 1B to 3B parameters, Q4_K_M.\n")
-        append("2. Close other apps; this phone has ${fmt(totalRam())} of RAM.\n")
-        append("3. Re-copy the file; a partial copy looks exactly like this.\n")
-        append("4. Keep the selector on CPU unless the GPU build is installed.\n\n")
-        append("Model file: ${fmt(f.length())}")
+        append(r.error.ifBlank { "The engine refused the file without giving a reason." })
+
+        val tips = mutableListOf<String>()
+        val free = freeRam()
+        if (f.length() > free) {
+            tips += "This model is ${fmt(f.length())} but only ${fmt(free)} of memory is free. " +
+                "A model must fit in memory, so try a 1B to 3B model in Q4_K_M."
+        }
+        if (engine.lastProbe.contains("unreadable")) {
+            tips += "The file header could not be read, which usually means the copy is incomplete " +
+                "or the file is not a GGUF."
+        }
+        if (accelerator != Accelerator.CPU) {
+            tips += "Switch the selector to CPU: this device's GPU driver may reject the model."
+        }
+        if (tips.isEmpty()) {
+            tips += "Try a smaller model (1B to 3B, Q4_K_M), then re-copy the file in case the " +
+                "transfer stopped early."
+        }
+        append("\n\n")
+        tips.forEachIndexed { i, t -> append("${i + 1}. $t\n") }
+        append("\nModel: ${f.name}, ${fmt(f.length())}")
+        if (engine.lastProbe.isNotBlank()) append("\nContents: ${engine.lastProbe}")
     }
 
     private fun buildDiagnostics(f: File, r: LoadResult): String = buildString {
@@ -267,28 +295,34 @@ class MainActivity : AppCompatActivity() {
         append("Build: ${if (BuildConfig.VULKAN_COMPILED) "GPU (Vulkan) + CPU" else "CPU only"}\n")
         append("Device: ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE}\n")
         append("ABI: ${Build.SUPPORTED_ABIS.joinToString()}\n")
-        append("Cores: ${Runtime.getRuntime().availableProcessors()}, using ${threadCount()} threads\n")
-        append("RAM: ${fmt(totalRam())} total, ${fmt(freeRam())} available\n")
-        append("Registered backends: ${engine.backendList}\n")
-        append("GPU offload supported: ${engine.supportsGpu()}\n")
+        append("Cores: ${Runtime.getRuntime().availableProcessors()}\n")
+        append("RAM: ${fmt(totalRam())} total, ${fmt(freeRam())} free\n")
+        append("Backends: ${engine.backendList}\n")
+        append("GPU offload supported: ${engine.supportsGpu()}\n\n")
         append("Model: ${f.name} (${fmt(f.length())})\n")
-        append("Accelerator: ${accelerator.label()}\n")
-        append("Loaded: ${r.ok}")
-        if (r.ok) append(", ${r.gpuLayers} GPU layers, ${r.contextSize} context\n${r.info}")
-        if (r.error.isNotBlank()) append("\nError: ${r.error}")
+        append("Contents: ${engine.lastProbe.ifBlank { "not probed" }}\n")
+        append("Requested: ${accelerator.label()}\n")
+        append("Loaded: ${r.ok}\n")
+        if (r.ok) {
+            append("Running: ${r.gpuLayers} GPU layers, context ${r.contextSize}, ")
+            append("${engine.activeThreads} threads, ${if (engine.activeMmap) "mapped" else "direct read"}\n")
+            append(r.info)
+            if (r.fellBackToCpu) append("\nNote: GPU was requested but the engine fell back to CPU.")
+        }
+        if (r.error.isNotBlank()) append("\n\nAttempts:\n${r.error}")
     }
 
     private fun showDiagnostics() {
-        if (diagnostics.isBlank()) { toast("Import a model first"); return }
+        if (diagnostics.isBlank()) { toast(getString(R.string.import_first)); return }
         AlertDialog.Builder(this)
-            .setTitle(com.localmind.app.R.string.diagnostics_title)
+            .setTitle(R.string.diagnostics_title)
             .setMessage(diagnostics)
-            .setPositiveButton(com.localmind.app.R.string.diagnostics_copy) { _, _ ->
+            .setPositiveButton(R.string.diagnostics_copy) { _, _ ->
                 val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 cm.setPrimaryClip(ClipData.newPlainText("diagnostics", diagnostics))
-                toast(getString(com.localmind.app.R.string.copied))
+                toast(getString(R.string.copied))
             }
-            .setNegativeButton(com.localmind.app.R.string.diagnostics_close, null)
+            .setNegativeButton(R.string.diagnostics_close, null)
             .show()
     }
 
@@ -303,21 +337,21 @@ class MainActivity : AppCompatActivity() {
     private fun freeRam(): Long = memInfo().availMem
 
     private fun fmt(bytes: Long): String = when {
-        bytes < 0 -> "unknown size"
-        bytes >= 1L shl 30 -> String.format("%.1f GB", bytes / 1073741824.0)
-        bytes >= 1L shl 20 -> String.format("%.0f MB", bytes / 1048576.0)
+        bytes < 0 -> "unknown"
+        bytes >= 1L shl 30 -> String.format(Locale.US, "%.1f GB", bytes / 1073741824.0)
+        bytes >= 1L shl 20 -> String.format(Locale.US, "%.0f MB", bytes / 1048576.0)
         else -> "$bytes B"
     }
 
     private fun Accelerator.label() = when (this) {
         Accelerator.CPU -> "CPU"
         Accelerator.GPU -> "GPU"
-        Accelerator.CPU_GPU -> "CPU+GPU"
+        Accelerator.CPU_GPU -> "CPU + GPU"
     }
 
     private fun alert(title: String, msg: String) =
         AlertDialog.Builder(this).setTitle(title).setMessage(msg)
-            .setPositiveButton("OK", null).show()
+            .setPositiveButton(android.R.string.ok, null).show()
 
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
 

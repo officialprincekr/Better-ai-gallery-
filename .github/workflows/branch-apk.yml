@@ -1,0 +1,145 @@
+name: Branch APK
+
+# Builds the same CPU and GPU APKs as Android CI, but for fix/** branches,
+# so a change is compiled and downloadable before it reaches main.
+on:
+  push:
+    branches: ["fix/**"]
+  workflow_dispatch:
+
+concurrency:
+  group: branch-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  LLAMA_TAG: b6000
+  NDK_VERSION: 27.2.12479018
+
+jobs:
+  cpu:
+    name: CPU APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android SDK components
+        run: |
+          set -eu
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          SDKM="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKM" ] || SDKM="$(find "$SDK/cmdline-tools" -path '*/bin/sdkmanager' | head -1)"
+          yes | "$SDKM" --licenses > /dev/null 2>&1 || true
+          "$SDKM" --install "platforms;android-35" "build-tools;35.0.0" \
+                            "ndk;${NDK_VERSION}" "cmake;3.22.1" > /tmp/sdkmanager.log 2>&1
+          echo "sdk.dir=$SDK" > local.properties
+          echo "ANDROID_NDK_HOME=$SDK/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Fetch pinned llama.cpp
+        run: bash scripts/fetch_llama_cpp.sh
+
+      - name: Bundle offline chat assets
+        run: bash scripts/fetch_web_assets.sh
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Build CPU APK
+        run: |
+          set -o pipefail
+          gradle :app:assembleDebug --no-daemon --stacktrace -PenableVulkan=false 2>&1 | tee /tmp/build.log
+        
+      - name: Show first compile errors
+        if: failure()
+        run: |
+          grep -nE "error:|e: |FAILURE|What went wrong" /tmp/build.log | head -40 || true
+
+      - name: Stage APK
+        if: always()
+        run: |
+          mkdir -p out
+          cp app/build/outputs/apk/debug/*.apk out/LocalMind-CPU.apk 2>/dev/null || true
+          ls -la out
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: localmind-cpu-apk
+          path: out/*.apk
+          if-no-files-found: warn
+
+      - name: Verify APK contents
+        continue-on-error: true
+        run: bash scripts/verify_apk.sh out/LocalMind-CPU.apk arm64-v8a x86_64
+
+  gpu:
+    name: GPU (Vulkan) APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android SDK components
+        run: |
+          set -eu
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          SDKM="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKM" ] || SDKM="$(find "$SDK/cmdline-tools" -path '*/bin/sdkmanager' | head -1)"
+          yes | "$SDKM" --licenses > /dev/null 2>&1 || true
+          "$SDKM" --install "platforms;android-35" "build-tools;35.0.0" \
+                            "ndk;${NDK_VERSION}" "cmake;3.22.1" > /tmp/sdkmanager.log 2>&1
+          echo "sdk.dir=$SDK" > local.properties
+          echo "ANDROID_NDK_HOME=$SDK/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+          echo "GLSLC=$SDK/ndk/${NDK_VERSION}/shader-tools/linux-x86_64/glslc" >> "$GITHUB_ENV"
+
+      - name: Fetch pinned llama.cpp
+        run: bash scripts/fetch_llama_cpp.sh
+
+      - name: Bundle offline chat assets
+        run: bash scripts/fetch_web_assets.sh
+
+      - name: Vulkan headers (vulkan.hpp is not in the NDK)
+        run: |
+          git clone --depth 1 --branch v1.3.275 https://github.com/KhronosGroup/Vulkan-Headers /tmp/vkh
+          test -x "$GLSLC"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Build GPU APK
+        run: |
+          set -o pipefail
+          gradle :app:assembleDebug --no-daemon --stacktrace -PenableVulkan=true \
+            -PvulkanGlslc="$GLSLC" -PvulkanIncludeDir=/tmp/vkh/include 2>&1 | tee /tmp/build.log
+
+      - name: Show first compile errors
+        if: failure()
+        run: |
+          grep -nE "error:|e: |FAILURE|What went wrong" /tmp/build.log | head -40 || true
+
+      - name: Stage APK
+        if: always()
+        run: |
+          mkdir -p out
+          cp app/build/outputs/apk/debug/*.apk out/LocalMind-GPU.apk 2>/dev/null || true
+          ls -la out
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: localmind-gpu-apk
+          path: out/*.apk
+          if-no-files-found: warn

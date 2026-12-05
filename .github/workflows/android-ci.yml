@@ -13,12 +13,11 @@ concurrency:
 env:
   LLAMA_TAG: b6000
   NDK_VERSION: 27.2.12479018
-  APP_ID: com.localmind.app
   APP_VERSION: 2.0.0
 
 jobs:
   cpu:
-    name: CPU APK, verified on an emulator
+    name: CPU APK + on-emulator engine test
     runs-on: ubuntu-latest
     timeout-minutes: 150
     steps:
@@ -59,37 +58,46 @@ jobs:
       - name: Verify APK contents
         run: bash scripts/verify_apk.sh app/build/outputs/apk/debug/app-debug.apk arm64-v8a x86_64
 
+      - name: Stage the CPU APK
+        run: |
+          mkdir -p /tmp/out
+          cp app/build/outputs/apk/debug/app-debug.apk "/tmp/out/LocalMind-${APP_VERSION}-cpu.apk"
+          (cd /tmp/out && sha256sum *.apk > SHA256SUMS.txt && cat SHA256SUMS.txt)
+
+      # Published before the engine test so you always get an installable file.
+      # If the test below fails, the run turns red and the log says why.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: localmind-cpu-apk
+          path: /tmp/out/*
+          if-no-files-found: error
+          retention-days: 30
+
       - name: Download a tiny GGUF model for the engine test
         id: model
         run: |
-          set -eu
-          URLS="
-          https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories15M-q4_0.gguf
-          https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories260K.gguf
-          https://huggingface.co/ggml-org/stories15M_MOE/resolve/main/stories15M_MOE-F16.gguf
-          "
-          for u in $URLS; do
+          for u in \
+            https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories15M-q4_0.gguf \
+            https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories260K.gguf; do
             echo "trying $u"
-            if curl -fsSL --retry 3 -o /tmp/smoke.gguf "$u"; then
-              if [ "$(stat -c%s /tmp/smoke.gguf)" -gt 100000 ]; then
-                echo "found=true" >> "$GITHUB_OUTPUT"
-                echo "using $u ($(stat -c%s /tmp/smoke.gguf) bytes)"
-                exit 0
-              fi
+            if curl -fsSL --retry 3 -o /tmp/smoke.gguf "$u" && [ "$(stat -c%s /tmp/smoke.gguf)" -gt 100000 ]; then
+              echo "found=true" >> "$GITHUB_OUTPUT"
+              echo "using $u ($(stat -c%s /tmp/smoke.gguf) bytes)"
+              exit 0
             fi
           done
           echo "found=false" >> "$GITHUB_OUTPUT"
-          echo "::warning::No test model could be downloaded; the engine test will be skipped"
+          echo "::warning::No test model could be downloaded; engine test skipped"
 
-      - name: Enable KVM for the emulator
+      - name: Enable KVM
+        if: steps.model.outputs.found == 'true'
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
             | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
 
-      - name: Load a real model on an emulator and generate tokens
-        id: engine_test
+      - name: Load a real GGUF on an emulator and generate tokens
         if: steps.model.outputs.found == 'true'
         uses: reactivecircus/android-emulator-runner@v2
         with:
@@ -101,34 +109,11 @@ jobs:
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           script: |
-            adb wait-for-device
             adb push /tmp/smoke.gguf /data/local/tmp/smoke.gguf
             adb shell chmod 644 /data/local/tmp/smoke.gguf
             adb logcat -c
-            gradle :app:connectedDebugAndroidTest --no-daemon --stacktrace \
-              -PenableVulkan=false -Pabis=arm64-v8a,x86_64
-            adb logcat -d -s localmind:V > /tmp/engine-logcat.txt || true
-
-      - name: Publish the engine log
-        if: always() && steps.model.outputs.found == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: engine-logcat
-          path: /tmp/engine-logcat.txt
-          if-no-files-found: ignore
-
-      - name: Stage the CPU APK
-        run: |
-          mkdir -p /tmp/out
-          cp app/build/outputs/apk/debug/app-debug.apk \
-             "/tmp/out/LocalMind-${APP_VERSION}-cpu.apk"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: localmind-cpu-apk
-          path: /tmp/out/*.apk
-          if-no-files-found: error
-          retention-days: 30
+            gradle :app:connectedDebugAndroidTest --no-daemon --stacktrace -PenableVulkan=false -Pabis=arm64-v8a,x86_64 || (adb logcat -d -s localmind:V AndroidRuntime:E TestRunner:V; exit 1)
+            adb logcat -d -s localmind:V
 
   gpu:
     name: GPU APK (Vulkan, best effort)
@@ -168,8 +153,7 @@ jobs:
           SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
           GLSLC="$SDK/ndk/${NDK_VERSION}/shader-tools/linux-x86_64/glslc"
           test -x "$GLSLC"
-          git clone --depth 1 --branch v1.3.275 \
-            https://github.com/KhronosGroup/Vulkan-Headers /tmp/vulkan-headers
+          git clone --depth 1 --branch v1.3.275 https://github.com/KhronosGroup/Vulkan-Headers /tmp/vulkan-headers
           echo "glslc=$GLSLC" >> "$GITHUB_OUTPUT"
           echo "include=/tmp/vulkan-headers/include" >> "$GITHUB_OUTPUT"
 
@@ -190,8 +174,7 @@ jobs:
       - name: Stage the GPU APK
         run: |
           mkdir -p /tmp/out
-          cp app/build/outputs/apk/debug/app-debug.apk \
-             "/tmp/out/LocalMind-${APP_VERSION}-gpu.apk"
+          cp app/build/outputs/apk/debug/app-debug.apk "/tmp/out/LocalMind-${APP_VERSION}-gpu.apk"
 
       - uses: actions/upload-artifact@v4
         with:

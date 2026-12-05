@@ -12,7 +12,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  LLAMA_TAG: b6000
+  LLAMA_TAG: v1.1.1
   NDK_VERSION: 27.2.12479018
 
 jobs:
@@ -54,11 +54,28 @@ jobs:
         run: |
           set -o pipefail
           gradle :app:assembleDebug --no-daemon --stacktrace -PenableVulkan=false 2>&1 | tee /tmp/build.log
-        
-      - name: Show first compile errors
+
+      - name: Expose exact build failure
         if: failure()
         run: |
-          grep -nE "error:|e: |FAILURE|What went wrong" /tmp/build.log | head -40 || true
+          echo "## First build errors" >> "$GITHUB_STEP_SUMMARY"
+          grep -nE "CMake Error|ninja: error|undefined reference|error:|e: |FAILURE|What went wrong" /tmp/build.log | head -60 | tee /tmp/errors.log || true
+          sed 's/%/%25/g; s/\r/%0D/g' /tmp/errors.log | while IFS= read -r line; do
+            echo "::error title=LocalMind build failure::$line"
+            printf '%s\n' "$line" >> "$GITHUB_STEP_SUMMARY"
+          done
+          echo "## Last 100 build-log lines" >> "$GITHUB_STEP_SUMMARY"
+          echo '```text' >> "$GITHUB_STEP_SUMMARY"
+          tail -100 /tmp/build.log >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload build diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: localmind-cpu-build-log
+          path: /tmp/build.log
+          if-no-files-found: error
 
       - name: Stage APK
         if: always()
@@ -110,7 +127,7 @@ jobs:
       - name: Bundle offline chat assets
         run: bash scripts/fetch_web_assets.sh
 
-      - name: Vulkan headers (vulkan.hpp is not in the NDK)
+      - name: Vulkan headers
         run: |
           git clone --depth 1 --branch v1.3.275 https://github.com/KhronosGroup/Vulkan-Headers /tmp/vkh
           test -x "$GLSLC"
@@ -125,10 +142,27 @@ jobs:
           gradle :app:assembleDebug --no-daemon --stacktrace -PenableVulkan=true \
             -PvulkanGlslc="$GLSLC" -PvulkanIncludeDir=/tmp/vkh/include 2>&1 | tee /tmp/build.log
 
-      - name: Show first compile errors
+      - name: Expose exact build failure
         if: failure()
         run: |
-          grep -nE "error:|e: |FAILURE|What went wrong" /tmp/build.log | head -40 || true
+          echo "## First build errors" >> "$GITHUB_STEP_SUMMARY"
+          grep -nE "CMake Error|ninja: error|undefined reference|error:|e: |FAILURE|What went wrong" /tmp/build.log | head -60 | tee /tmp/errors.log || true
+          sed 's/%/%25/g; s/\r/%0D/g' /tmp/errors.log | while IFS= read -r line; do
+            echo "::error title=LocalMind build failure::$line"
+            printf '%s\n' "$line" >> "$GITHUB_STEP_SUMMARY"
+          done
+          echo "## Last 100 build-log lines" >> "$GITHUB_STEP_SUMMARY"
+          echo '```text' >> "$GITHUB_STEP_SUMMARY"
+          tail -100 /tmp/build.log >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload build diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: localmind-gpu-build-log
+          path: /tmp/build.log
+          if-no-files-found: error
 
       - name: Stage APK
         if: always()

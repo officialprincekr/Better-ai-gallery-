@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Clones the llama.cpp revision this JNI bridge was written against.
-# The tag is deliberately pinned: llama.cpp changes its C API regularly.
+# Clones the tested llama.cpp release used by the JNI bridge.
+# Keep this pinned for reproducible Android builds while supporting current GGUFs.
 set -euo pipefail
 
-LLAMA_TAG="${LLAMA_TAG:-b6000}"
+LLAMA_TAG="${LLAMA_TAG:-v1.1.1}"
 TARGET="app/src/main/cpp/llama.cpp"
 
 rm -rf "$TARGET"

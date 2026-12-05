@@ -278,8 +278,10 @@ static jlong jni_load(JNIEnv *env, jobject, jstring jpath,
     ProgressState prog;
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = n_gpu_layers;
-    mp.use_mmap = use_mmap == JNI_TRUE;
-    mp.use_mlock = false;
+    // v1.1.1 replaced the use_mmap/use_mlock booleans with this enum.
+    // MMAP is the fast path; NONE is the plain-read retry used by the
+    // load fallback chain when mmap fails on a device.
+    mp.load_mode = (use_mmap == JNI_TRUE) ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE;
     mp.progress_callback = load_progress;
     mp.progress_callback_user_data = &prog;
     LOGi("load %s gpu=%d ctx=%d threads=%d batch=%d mmap=%d",

@@ -12,7 +12,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  LLAMA_TAG: b6000
+  LLAMA_TAG: v1.1.1
   NDK_VERSION: 27.2.12479018
 
 jobs:
@@ -54,7 +54,7 @@ jobs:
         run: |
           set -o pipefail
           gradle :app:assembleDebug --no-daemon --stacktrace -PenableVulkan=false 2>&1 | tee /tmp/build.log
-        
+
       - name: Show first compile errors
         if: failure()
         run: |
@@ -110,7 +110,7 @@ jobs:
       - name: Bundle offline chat assets
         run: bash scripts/fetch_web_assets.sh
 
-      - name: Vulkan headers (vulkan.hpp is not in the NDK)
+      - name: Vulkan headers
         run: |
           git clone --depth 1 --branch v1.3.275 https://github.com/KhronosGroup/Vulkan-Headers /tmp/vkh
           test -x "$GLSLC"

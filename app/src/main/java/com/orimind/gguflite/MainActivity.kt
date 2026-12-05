@@ -15,7 +15,10 @@ import androidx.lifecycle.lifecycleScope
 import com.orimind.gguflite.databinding.ActivityMainBinding
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
@@ -23,6 +26,7 @@ import java.io.File
 class MainActivity : AppCompatActivity() {
     private lateinit var b: ActivityMainBinding
     private val llama = LlamaBridge()
+    private val loadMutex = Mutex()
     private var modelPath: String? = null
     private var backend = Backend.CPU
     private var genJob: Job? = null
@@ -40,15 +44,16 @@ class MainActivity : AppCompatActivity() {
         llama.init()
 
         b.spinnerBackend.adapter = ArrayAdapter(
-            this,
-            android.R.layout.simple_spinner_dropdown_item,
+            this, android.R.layout.simple_spinner_dropdown_item,
             listOf("CPU", "GPU (Vulkan)", "CPU + GPU (balanced)")
         )
         b.spinnerBackend.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(p: AdapterView<*>?, v: android.view.View?, pos: Int, id: Long) {
-                backend = Backend.entries[pos]
+                val picked = Backend.entries[pos]
+                if (picked == backend) return          // ignore the initial callback
+                backend = picked
                 if (!llama.vulkanCompiled && backend != Backend.CPU) {
-                    toast("This build has no Vulkan backend; running on CPU")
+                    toast("This APK has no GPU backend; running on CPU")
                 }
                 if (modelPath != null) reload()
             }
@@ -86,7 +91,9 @@ class MainActivity : AppCompatActivity() {
     private fun importModel(uri: Uri) {
         b.tvModel.text = "Copying model into app storage..."
         lifecycleScope.launch(Dispatchers.IO) {
-            val name = queryName(uri) ?: "model.gguf"
+            val name = (queryName(uri) ?: "model.gguf").let {
+                if (it.endsWith(".gguf", true)) it else "$it.gguf"
+            }
             val dest = File(getExternalFilesDir("models"), name)
             val ok = runCatching {
                 contentResolver.openInputStream(uri)?.use { input ->
@@ -94,25 +101,29 @@ class MainActivity : AppCompatActivity() {
                 } ?: error("Cannot open file")
             }.isSuccess
             withContext(Dispatchers.Main) {
-                if (ok) { modelPath = dest.absolutePath; reload() }
-                else { b.tvModel.text = "Import failed"; toast("Import failed") }
+                if (ok) { dest.setLastModified(System.currentTimeMillis()); modelPath = dest.absolutePath; reload() }
+                else { dest.delete(); b.tvModel.text = "Import failed"; toast("Import failed") }
             }
         }
     }
 
+    /** Stops any running reply, waits for it to finish, then reloads. Never runs two loads at once. */
     private fun reload() {
         val path = modelPath ?: return
-        b.tvModel.text = "Loading ${File(path).name} on ${backend.label()}..."
+        val want = backend
+        b.tvModel.text = "Loading ${File(path).name} on ${want.label()}..."
         b.btnSend.isEnabled = false
-        lifecycleScope.launch(Dispatchers.Default) {
-            val ok = llama.load(path, backend)
-            withContext(Dispatchers.Main) {
+        lifecycleScope.launch {
+            llama.stop()
+            genJob?.cancelAndJoin()
+            loadMutex.withLock {
+                val ok = withContext(Dispatchers.Default) { llama.load(path, want) }
                 b.btnSend.isEnabled = ok
                 b.tvModel.text = when {
-                    !ok -> "Load failed - try CPU mode or a smaller model"
-                    llama.activeGpuLayers == 0 && backend != Backend.CPU ->
-                        "${File(path).name} | CPU (GPU unavailable)"
-                    else -> "${File(path).name} | ${backend.label()} | ${llama.activeGpuLayers} GPU layers"
+                    !ok -> "Load failed: try CPU mode or a smaller model"
+                    llama.activeGpuLayers == 0 && want != Backend.CPU ->
+                        "${File(path).name} | CPU (GPU unavailable on this device)"
+                    else -> "${File(path).name} | ${want.label()} | ${llama.activeGpuLayers} GPU layers"
                 }
             }
         }
@@ -122,7 +133,7 @@ class MainActivity : AppCompatActivity() {
         val text = b.etInput.text.toString().trim()
         if (text.isEmpty()) return
         if (genJob?.isActive == true) { toast("Still generating..."); return }
-        if (!llama.isLoaded) { toast("Import a model first"); return }
+        if (!llama.isLoaded || loadMutex.isLocked) { toast("Model not ready yet"); return }
         b.etInput.setText("")
 
         history.add("user" to text)
@@ -132,19 +143,21 @@ class MainActivity : AppCompatActivity() {
         val sb = StringBuilder()
         b.btnStop.isEnabled = true
         genJob = lifecycleScope.launch {
-            llama.generate(prompt).collect { piece ->
-                sb.append(piece)
-                streamAssistant(sb.toString())
+            try {
+                llama.generate(prompt).collect { piece ->
+                    sb.append(piece)
+                    streamAssistant(sb.toString())
+                }
+                if (sb.isEmpty()) streamAssistant("_(no output: try a shorter prompt or another model)_")
+                else history.add("assistant" to sb.toString())
+            } finally {
+                b.btnStop.isEnabled = false
             }
-            if (sb.isNotEmpty()) history.add("assistant" to sb.toString())
-            b.btnStop.isEnabled = false
         }
     }
 
     private fun addMessage(role: String, md: String) {
-        b.webChat.evaluateJavascript(
-            "addMessage(${JSONObject.quote(role)}, ${JSONObject.quote(md)});", null
-        )
+        b.webChat.evaluateJavascript("addMessage(${JSONObject.quote(role)}, ${JSONObject.quote(md)});", null)
     }
 
     private fun streamAssistant(md: String) {
@@ -169,7 +182,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         llama.stop()
-        llama.unload()
+        if (genJob?.isActive != true) llama.unload()   // never free the model mid-generation
         super.onDestroy()
     }
 }

@@ -3,24 +3,287 @@
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="stylesheet" href="katex/katex.min.css">
 <script src="katex/katex.min.js"></script>
-<script src="marked.min.js"></script><script src="purify.min.js"></script>
+<script src="marked.min.js"></script>
+<script src="purify.min.js"></script>
 <style>
-:root{color-scheme:dark;--bg:#000;--panel:#101014;--panel2:#171720;--user:#251b38;--userLine:#493468;--accent:#a78bfa;--text:#f5f3fa;--muted:#aaa5b2;--line:#2d2d35;--bad:#ffb4ab}
-*{box-sizing:border-box}html,body{background:var(--bg);color:var(--text)}body{font-family:Roboto,system-ui,sans-serif;margin:0;padding:10px 10px 24px;font-size:15px;line-height:1.56}.empty{color:#8f8a99;text-align:center;margin-top:34%;font-size:14px;line-height:1.7}.empty strong{color:#ddd8e5;font-weight:600}.msg{border-radius:20px;padding:36px 14px 14px;margin:10px 0;position:relative;overflow-wrap:anywhere;box-shadow:0 0 0 1px rgba(255,255,255,.02)}.user{background:var(--user);border:1px solid var(--userLine)}.assistant{background:var(--panel);border:1px solid var(--line)}.role{position:absolute;top:10px;left:14px;font-size:10px;letter-spacing:.08em;color:var(--muted);text-transform:uppercase}.copybar{position:absolute;top:7px;right:8px}.cbtn{font-size:11px;background:#222229;color:#e7e2ee;border:1px solid #3a3945;border-radius:999px;padding:5px 10px}.cbtn:active{background:var(--accent);color:#100b18}.body>:first-child{margin-top:0}.body>:last-child{margin-bottom:0}a{color:#c4b5fd}p{margin:0 0 12px}ul,ol{padding-left:22px}blockquote{border-left:3px solid var(--accent);margin:10px 0;padding:6px 12px;color:#ddd8e5;background:#0b0b10;border-radius:8px}pre{background:#06060a;border:1px solid #2b2b34;padding:40px 12px 12px;border-radius:14px;overflow-x:auto;position:relative}code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;color:#ece7f4}p code,li code{background:#1a1a22;border:1px solid #2c2c36;border-radius:6px;padding:1px 5px}table{border-collapse:collapse;width:100%;display:block;overflow-x:auto}th,td{border-bottom:1px solid var(--line);padding:7px 8px;text-align:left;white-space:nowrap}.eq-wrap{margin:8px 0}.eq-display{overflow-x:auto;overflow-y:hidden;padding:10px 0}.eq-inline{display:inline-block;max-width:100%;vertical-align:-.2em}.eq-tools{display:flex;gap:8px;margin-top:2px}.texbtn{font-size:10px;color:var(--accent);background:#171720;border:1px solid #333240;border-radius:999px;padding:4px 8px}.eq-error{display:inline-block;color:var(--bad);background:#241312;border:1px solid #5d2b27;border-radius:10px;padding:7px 9px}.eq-pending{display:inline-block;color:#d6caff;background:#191423;border:1px solid #3b2c5c;border-radius:999px;padding:4px 9px}.katex{color:var(--text)}.katex-display{margin:.15em 0}.gallery-chip{display:inline-flex;align-items:center;gap:6px;color:#cfc8da;background:#121218;border:1px solid #2d2d35;border-radius:999px;padding:4px 9px;font-size:12px}
-</style></head><body><div id="chat"><div class="empty" id="empty"><strong>Choose a GGUF model</strong><br>Everything stays on this device.<br>Math is rendered as real notation, with LaTeX available to copy.</div></div>
+:root{color-scheme:dark;--bg:#000;--panel:#111116;--user:#251b38;--userLine:#493468;--accent:#a78bfa;--text:#f5f3fa;--muted:#aaa5b2;--line:#2d2d35;--bad:#ffb4ab}
+*{box-sizing:border-box}
+html,body{background:var(--bg);color:var(--text)}
+body{font-family:Roboto,system-ui,sans-serif;margin:0;padding:10px 10px 22px;font-size:15px;line-height:1.55;-webkit-text-size-adjust:100%}
+.banner{background:#2a1416;border:1px solid #5d2a2e;color:var(--bad);border-radius:12px;padding:10px 12px;margin:0 0 10px;font-size:13px}
+.msg{border-radius:18px;padding:31px 14px 14px;margin:10px 0;position:relative;overflow-wrap:anywhere}
+.user{background:var(--user);border:1px solid var(--userLine)}
+.assistant{background:var(--panel);border:1px solid var(--line)}
+.role{position:absolute;top:9px;left:14px;font-size:10px;letter-spacing:.08em;color:var(--muted);text-transform:uppercase}
+.copybar{position:absolute;top:7px;right:8px}
+.cbtn{font-size:11px;background:#222229;color:#d8d4df;border:1px solid #393943;border-radius:8px;padding:4px 9px;font-family:inherit}
+.cbtn:active{background:var(--accent);color:#100b18}
+pre{background:#08080b;border:1px solid #2b2b34;padding:12px;border-radius:12px;overflow-x:auto;position:relative}
+code{font-family:ui-monospace,Menlo,monospace;font-size:13px;color:#e9e5f0}
+.tablewrap{overflow-x:auto}
+table{border-collapse:collapse;width:100%}
+th,td{border-bottom:1px solid var(--line);padding:7px 8px;text-align:left;white-space:nowrap}
+.mathblock{margin:10px 0;position:relative}
+.mathscroll{overflow-x:auto;overflow-y:hidden;padding:6px 0}
+.katex-display{margin:0}
+.mathinline{cursor:pointer}
+.mathbad{color:var(--muted);font-style:italic;font-size:13px}
+.texbtn{font-size:10px;color:var(--accent);background:none;border:0;padding:2px 4px;font-family:inherit}
+.pending{color:var(--muted);letter-spacing:.2em}
+.empty{color:#8f8a99;text-align:center;margin-top:34%;font-size:14px;line-height:1.7}
+.empty strong{color:#ddd8e5;font-weight:500}
+a{color:#bca7ff}
+</style></head><body>
+<div id="banner" class="banner" style="display:none"></div>
+<div id="chat"><div class="empty" id="empty"><strong>Choose a GGUF model</strong><br>Everything stays on this device.<br>Maths appears as proper notation, with LaTeX available to copy.</div></div>
 <script>
-const chat=document.getElementById('chat'),sources=[];let eqId=0;
-function copy(t){if(window.Android)Android.copyText(t);else navigator.clipboard.writeText(t)}
-function esc(s){return String(s).replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]))}
-function protectCode(md){const code=[];let out=String(md||'');const keep=m=>(code.push(m),'\u0000CODE'+(code.length-1)+'\u0000');out=out.replace(/```[\s\S]*?(?:```|$)/g,keep).replace(/`[^`\n]*(?:`|$)/g,keep);return{out,code}}
-function restoreCode(s,code){return s.replace(/\u0000CODE(\d+)\u0000/g,(_,i)=>code[+i])}
-function markMathInText(s,eqs){const keep=(raw,tex,display,pending=false)=>(eqs.push({raw,tex,display,pending}),'\u0000EQ'+(eqs.length-1)+'\u0000');const env='(?:align\*?|aligned|gather\*?|equation\*?|cases|matrix|pmatrix|bmatrix|vmatrix|Vmatrix|smallmatrix)';let out=s.replace(new RegExp('\\\\begin\\{'+env+'\\}[\\s\\S]*?\\\\end\\{'+env+'\\}','g'),m=>keep(m,m,true));out=out.replace(/\$\$([\s\S]+?)\$\$/g,(m,t)=>keep(m,t,true)).replace(/\\\[([\s\S]+?)\\\]/g,(m,t)=>keep(m,t,true)).replace(/\\\(([^]*?)\\\)/g,(m,t)=>keep(m,t,false));out=out.replace(/(^|[^\\])\$([^$\n][^\n]*?[^\\])\$/g,(m,p,t)=>p+keep(m,t,false));out=hideDangling(out,keep);return out}
-function hideDangling(s,keep){const starts=['$$','\\[','\\(','\\begin{'];let cut=-1;for(const st of starts){const i=s.lastIndexOf(st);if(i>=0)cut=Math.max(cut,i)}const dollars=[...s.matchAll(/(^|[^\\])\$/g)];if(dollars.length%2===1)cut=Math.max(cut,dollars[dollars.length-1].index+(dollars[dollars.length-1][1]?1:0));if(cut>=0){const before=s.slice(0,cut),tail=s.slice(cut);if(tail.trim())return before+keep(tail,tail,true,true)}return s}
-function renderMarkdown(md){const pc=protectCode(md);const eqs=[];let text=markMathInText(pc.out,eqs);text=restoreCode(text,pc.code);let html=window.marked?marked.parse(text,{mangle:false,headerIds:false}):esc(text);html=DOMPurify?DOMPurify.sanitize(html,{ADD_ATTR:['data-eq']}).trim():html;const box=document.createElement('div');box.innerHTML=html;replaceEqTokens(box,eqs);wireCodeCopy(box);return box.innerHTML}
-function replaceEqTokens(root,eqs){const walker=document.createTreeWalker(root,NodeFilter.SHOW_TEXT);const nodes=[];while(walker.nextNode())if(/\u0000EQ\d+\u0000/.test(walker.currentNode.nodeValue))nodes.push(walker.currentNode);for(const node of nodes){const frag=document.createDocumentFragment();const parts=node.nodeValue.split(/(\u0000EQ\d+\u0000)/g);for(const part of parts){const m=part.match(/^\u0000EQ(\d+)\u0000$/);if(!m){frag.appendChild(document.createTextNode(part));continue}frag.appendChild(makeEquation(eqs[+m[1]]))}node.parentNode.replaceChild(frag,node)}}
-function makeEquation(e){const id='eq'+(eqId++);if(e.pending){const span=document.createElement('span');span.className='eq-pending';span.textContent='Rendering equation…';return span}const outer=document.createElement(e.display?'div':'span');outer.className=e.display?'eq-wrap':'eq-inline';const holder=document.createElement(e.display?'div':'span');holder.className=e.display?'eq-display':'eq-inline';try{if(!window.katex)throw new Error('KaTeX missing');katex.render(e.tex,holder,{displayMode:e.display,throwOnError:true,strict:'ignore',trust:false})}catch(err){holder.className='eq-error';holder.textContent='Equation could not be rendered'}outer.appendChild(holder);const tools=document.createElement(e.display?'div':'span');tools.className=e.display?'eq-tools':'eq-tools eq-inline';const b=document.createElement('button');b.className='texbtn';b.textContent='Copy LaTeX';b.onclick=()=>copy(e.raw);tools.appendChild(b);outer.appendChild(tools);outer.id=id;return outer}
-function wireCodeCopy(el){el.querySelectorAll('pre').forEach(pre=>{if(pre.dataset.wired)return;const btn=document.createElement('button');btn.className='cbtn';btn.textContent='Copy code';btn.style.cssText='position:absolute;top:7px;right:7px';btn.onclick=()=>copy(pre.querySelector('code')?pre.querySelector('code').innerText:pre.innerText.replace('Copy code',''));pre.appendChild(btn);pre.dataset.wired='1'})}
-function fill(body,md){body.innerHTML=renderMarkdown(md)}
-function addMessage(role,md){const e=document.getElementById('empty');if(e)e.remove();const idx=sources.length;sources.push(md);const div=document.createElement('div');div.className='msg '+role;div.innerHTML='<div class="role">'+(role==='user'?'You':'Local model')+'</div><div class="copybar"><button class="cbtn" onclick="copy(sources['+idx+'])">Copy message</button></div><div class="body"></div>';fill(div.querySelector('.body'),md);chat.appendChild(div);window.scrollTo(0,document.body.scrollHeight)}
-function updateLast(md){const idx=sources.length-1;if(idx<0)return;sources[idx]=md;const nodes=chat.querySelectorAll('.msg');if(!nodes.length)return;fill(nodes[nodes.length-1].querySelector('.body'),md);window.scrollTo(0,document.body.scrollHeight)}
+/* ---------------------------------------------------------------------------
+ * LocalMind offline chat renderer.
+ *
+ * Equations are rendered by calling katex.renderToString() on every maths
+ * segment this file finds itself. The auto-render contrib plugin is
+ * deliberately not used: when it is absent the app silently prints raw LaTeX,
+ * which is exactly the bug this renderer replaces.
+ * ------------------------------------------------------------------------- */
+
+var chat = document.getElementById('chat');
+var sources = [];
+var SLOT_OPEN = '@@LM';
+var SLOT_CLOSE = '@@';
+
+/* A missing library must be visible, never a silently unrendered equation. */
+(function boot(){
+  var missing = [];
+  if (typeof katex === 'undefined' || !katex.renderToString) missing.push('KaTeX');
+  if (typeof marked === 'undefined') missing.push('marked');
+  if (typeof DOMPurify === 'undefined') missing.push('DOMPurify');
+  if (missing.length) {
+    var b = document.getElementById('banner');
+    b.style.display = 'block';
+    b.textContent = 'Renderer assets missing from this build: ' + missing.join(', ') +
+      '. Maths and formatting will not display correctly.';
+  }
+})();
+
+function copy(t){
+  if (window.Android && window.Android.copyText) window.Android.copyText(t);
+  else if (navigator.clipboard) navigator.clipboard.writeText(t);
+}
+
+function escapeHtml(s){
+  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+}
+
+/* --------------------------------------------------------------- maths ---- */
+
+function mathHtml(tex, display){
+  try {
+    return katex.renderToString(tex, {
+      displayMode: display,
+      throwOnError: true,
+      strict: 'ignore',
+      output: 'html',
+      trust: false
+    });
+  } catch (e) {
+    return '<span class="mathbad">Equation could not be rendered</span>';
+  }
+}
+
+function slotHtml(slot){
+  if (slot.kind === 'pending') return '<span class="pending">\u2026</span>';
+  if (slot.kind === 'code') return escapeHtml(slot.raw);
+  var tex = slot.tex;
+  var body = mathHtml(tex, slot.display);
+  var enc = encodeURIComponent(tex);
+  if (slot.display) {
+    return '<div class="mathblock"><div class="mathscroll">' + body + '</div>' +
+           '<button class="texbtn" data-tex="' + enc + '">Copy LaTeX</button></div>';
+  }
+  return '<span class="mathinline" data-tex="' + enc + '">' + body + '</span>';
+}
+
+/* Pulls every complete maths segment out of the markdown, newest syntax first. */
+function extractMath(s, put){
+  s = s.replace(/\$\$([\s\S]+?)\$\$/g, function(m, tex){
+    return put({kind:'math', tex:tex, display:true});
+  });
+  s = s.replace(/\\\[([\s\S]+?)\\\]/g, function(m, tex){
+    return put({kind:'math', tex:tex, display:true});
+  });
+  s = s.replace(/\\begin\{(align\*?|aligned|alignat\*?|cases|equation\*?|gather\*?|split|array|[bBpvV]?matrix|smallmatrix)\}([\s\S]+?)\\end\{\1\}/g,
+    function(m){ return put({kind:'math', tex:m, display:true}); });
+  s = s.replace(/\\\(([\s\S]+?)\\\)/g, function(m, tex){
+    return put({kind:'math', tex:tex, display:false});
+  });
+  /* Inline $...$: no lookbehind, so it also works on older WebView builds.
+     A trailing digit is excluded so prices such as $5 and $9 are left alone. */
+  s = s.replace(/(^|[^\\$])\$(?!\s)((?:\\.|[^$\\\n])+?)\$(?!\d)/g, function(m, pre, tex){
+    return pre + put({kind:'math', tex:tex, display:false});
+  });
+  return s;
+}
+
+/* While tokens are still arriving, anything after an unclosed opener is held
+   back, so a half-written equation is never shown as raw source. */
+function holdIncomplete(s, put){
+  var m = s.match(/\$\$|\\\[|\\\(|\\begin\{[a-zA-Z*]+\}|\$/);
+  if (!m) return s;
+  return s.slice(0, m.index) + put({kind:'pending'});
+}
+
+/* ------------------------------------------------------------- pipeline ---- */
+
+function toHtml(md, streaming){
+  var slots = [];
+  function put(o){ slots.push(o); return SLOT_OPEN + (slots.length - 1) + SLOT_CLOSE; }
+
+  var s = String(md == null ? '' : md);
+
+  /* Code first: maths inside code must never be parsed as maths. */
+  s = s.replace(/```[\s\S]*?```/g, function(m){ return put({kind:'code', raw:m}); });
+  if (streaming) {
+    s = s.replace(/```[\s\S]*$/, function(m){ return put({kind:'code', raw:m + '\n```'}); });
+  }
+  s = s.replace(/`[^`\n]+`/g, function(m){ return put({kind:'code', raw:m}); });
+
+  s = extractMath(s, put);
+  if (streaming) s = holdIncomplete(s, put);
+
+  /* Code goes back in before markdown runs, so fences render as real blocks. */
+  s = s.replace(/@@LM(\d+)@@/g, function(m, i){
+    var slot = slots[+i];
+    return slot && slot.kind === 'code' ? slot.raw : m;
+  });
+
+  var html;
+  try {
+    html = (typeof marked !== 'undefined')
+      ? marked.parse(s, {gfm:true, breaks:true})
+      : '<p>' + escapeHtml(s) + '</p>';
+  } catch (e) {
+    html = '<p>' + escapeHtml(s) + '</p>';
+  }
+
+  /* Model output is sanitised; KaTeX output is generated locally and injected
+     afterwards so the sanitiser cannot strip its markup. */
+  if (typeof DOMPurify !== 'undefined') html = DOMPurify.sanitize(html);
+
+  html = html.replace(/<p>\s*@@LM(\d+)@@\s*<\/p>/g, function(m, i){
+    var slot = slots[+i];
+    return slot ? slotHtml(slot) : m;
+  });
+  html = html.replace(/@@LM(\d+)@@/g, function(m, i){
+    var slot = slots[+i];
+    return slot ? slotHtml(slot) : m;
+  });
+
+  html = html.replace(/<table>/g, '<div class="tablewrap"><table>')
+             .replace(/<\/table>/g, '</table></div>');
+  return html;
+}
+
+/* ------------------------------------------------------------- wiring ----- */
+
+function wire(el){
+  var i, n;
+  var tex = el.querySelectorAll('.texbtn');
+  for (i = 0; i < tex.length; i++) {
+    n = tex[i];
+    if (n.dataset.wired) continue;
+    n.dataset.wired = '1';
+    n.onclick = (function(node){ return function(){ copy(decodeURIComponent(node.dataset.tex)); }; })(n);
+  }
+  var inline = el.querySelectorAll('.mathinline');
+  for (i = 0; i < inline.length; i++) {
+    n = inline[i];
+    if (n.dataset.wired) continue;
+    n.dataset.wired = '1';
+    n.onclick = (function(node){ return function(){ copy(decodeURIComponent(node.dataset.tex)); }; })(n);
+  }
+  var pres = el.querySelectorAll('pre');
+  for (i = 0; i < pres.length; i++) {
+    n = pres[i];
+    if (n.dataset.wired) continue;
+    n.dataset.wired = '1';
+    var btn = document.createElement('button');
+    btn.className = 'cbtn';
+    btn.textContent = 'Copy code';
+    btn.style.cssText = 'position:absolute;top:7px;right:7px';
+    btn.onclick = (function(pre){
+      return function(){
+        var c = pre.querySelector('code');
+        copy(c ? c.innerText : pre.innerText);
+      };
+    })(n);
+    n.appendChild(btn);
+  }
+}
+
+function fill(body, md, streaming){
+  body.innerHTML = toHtml(md, streaming);
+  wire(body);
+}
+
+function atBottom(){
+  return (window.innerHeight + window.pageYOffset) >= (document.body.scrollHeight - 80);
+}
+
+function addMessage(role, md){
+  var e = document.getElementById('empty');
+  if (e) e.parentNode.removeChild(e);
+  var idx = sources.length;
+  sources.push(md);
+  var div = document.createElement('div');
+  div.className = 'msg ' + role;
+  div.innerHTML =
+    '<div class="role">' + (role === 'user' ? 'You' : 'Local model') + '</div>' +
+    '<div class="copybar"><button class="cbtn" data-copy="' + idx + '">Copy</button></div>' +
+    '<div class="body"></div>';
+  var cb = div.querySelector('[data-copy]');
+  cb.onclick = function(){ copy(sources[idx]); };
+  fill(div.querySelector('.body'), md, false);
+  chat.appendChild(div);
+  window.scrollTo(0, document.body.scrollHeight);
+}
+
+/* Only the streaming message is re-rendered, never the whole conversation. */
+var pendingFrame = null;
+function updateLast(md){
+  var idx = sources.length - 1;
+  if (idx < 0) return;
+  sources[idx] = md;
+  if (pendingFrame) return;
+  pendingFrame = requestAnimationFrame(function(){
+    pendingFrame = null;
+    var nodes = chat.querySelectorAll('.msg');
+    if (!nodes.length) return;
+    var stick = atBottom();
+    fill(nodes[nodes.length - 1].querySelector('.body'), sources[sources.length - 1], true);
+    if (stick) window.scrollTo(0, document.body.scrollHeight);
+  });
+}
+
+/* Called once the stream ends so held equations are finalised. */
+function finishLast(){
+  var idx = sources.length - 1;
+  if (idx < 0) return;
+  var nodes = chat.querySelectorAll('.msg');
+  if (!nodes.length) return;
+  fill(nodes[nodes.length - 1].querySelector('.body'), sources[idx], false);
+  window.scrollTo(0, document.body.scrollHeight);
+}
+
+function scrollToEnd(){ window.scrollTo(0, document.body.scrollHeight); }
+
+/* Renders a fixed sample so maths support can be checked without a model. */
+function selfTest(){
+  addMessage('assistant',
+    'Inline $E=mc^2$ and a fraction $\\frac{1}{2}$.\n\n' +
+    'Display:\n\n$$x=\\frac{-b\\pm\\sqrt{b^2-4ac}}{2a}$$\n\n' +
+    'Bracket form:\n\n\\[\\int_0^1 x^2\\,dx=\\frac{1}{3}\\]\n\n' +
+    'Cases:\n\n$$\\begin{cases} x & x\\ge 0 \\\\ -x & x<0 \\end{cases}$$\n\n' +
+    'Code must stay literal:\n\n```python\nprint("$x^2$ stays text")\n```\n\n' +
+    'A price such as $5 is not maths.');
+}
 </script></body></html>

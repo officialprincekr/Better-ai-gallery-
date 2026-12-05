@@ -6,6 +6,10 @@ local.properties
 build/
 app/build/
 app/.cxx/
+app/src/main/cpp/llama.cpp/
+app/src/main/assets/katex/
+app/src/main/assets/marked.min.js
+app/src/main/assets/purify.min.js
 *.apk
 *.aab
 .DS_Store

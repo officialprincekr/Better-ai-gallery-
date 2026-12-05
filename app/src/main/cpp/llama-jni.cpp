@@ -1,16 +1,20 @@
 // JNI bridge between the Kotlin LlamaEngine and llama.cpp.
 //
-// Two deliberate choices make this robust:
+// Three deliberate choices make this robust:
 //   1. Methods are registered with RegisterNatives in JNI_OnLoad, so linkage
 //      never depends on mangled Java_<package>_<class> symbol names.
 //   2. Text crosses the boundary as UTF-16. NewStringUTF expects *modified*
 //      UTF-8 and corrupts 4-byte sequences such as emoji.
+//   3. Failures report llama.cpp's own log text. A sentence invented here
+//      cannot distinguish an unsupported architecture from an OOM.
 
 #include <jni.h>
 #include <android/log.h>
 
 #include <algorithm>
 #include <atomic>
+#include <deque>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -114,7 +118,42 @@ static bool utf8_is_complete(const std::string &s) {
 static std::atomic<bool> g_backend_ready{false};
 static std::string g_err;
 
-static void set_err(const std::string &s) { g_err = s; LOGe("%s", s.c_str()); }
+// llama.cpp prints the real reason for a refused load ("unknown model
+// architecture", "tensor ... has wrong shape", "failed to allocate"). Keeping
+// the last few error lines turns a useless generic message into a diagnosis.
+static std::mutex g_log_mutex;
+static std::deque<std::string> g_log_tail;
+
+static void log_push(const char *text) {
+    if (!text) return;
+    std::string line(text);
+    while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
+    if (line.empty()) return;
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    g_log_tail.push_back(line);
+    while (g_log_tail.size() > 8) g_log_tail.pop_front();
+}
+
+static std::string log_tail_join() {
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    std::string out;
+    for (const auto &l : g_log_tail) {
+        if (!out.empty()) out += "\n";
+        out += l;
+    }
+    return out;
+}
+
+static void log_tail_clear() {
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    g_log_tail.clear();
+}
+
+static void set_err(const std::string &s) {
+    const std::string tail = log_tail_join();
+    g_err = tail.empty() ? s : s + "\n\nEngine log:\n" + tail;
+    LOGe("%s", g_err.c_str());
+}
 
 struct Session {
     llama_model       *model = nullptr;
@@ -133,8 +172,8 @@ struct Session {
 
 static void log_cb(ggml_log_level level, const char *text, void *) {
     if (!text) return;
-    if (level == GGML_LOG_LEVEL_ERROR) LOGe("%s", text);
-    else if (level == GGML_LOG_LEVEL_WARN) LOGw("%s", text);
+    if (level == GGML_LOG_LEVEL_ERROR) { LOGe("%s", text); log_push(text); }
+    else if (level == GGML_LOG_LEVEL_WARN) { LOGw("%s", text); log_push(text); }
 }
 
 // ------------------------------------------------------------- methods
@@ -175,6 +214,12 @@ static bool gguf_int_any(const gguf_context *g, int64_t id, int64_t &out) {
     }
 }
 
+static std::string gguf_arch(const gguf_context *g) {
+    const int64_t id = gguf_find_key(g, "general.architecture");
+    if (id >= 0 && gguf_get_kv_type(g, id) == GGUF_TYPE_STRING) return gguf_get_val_str(g, id);
+    return "";
+}
+
 static jint jni_layer_count(JNIEnv *env, jobject, jstring jpath) {
     const std::string path = jstring_to_utf8(env, jpath);
     gguf_init_params p{}; p.no_alloc = true; p.ctx = nullptr;
@@ -184,34 +229,71 @@ static jint jni_layer_count(JNIEnv *env, jobject, jstring jpath) {
         return -1;
     }
     int64_t layers = -1;
-    const int64_t arch = gguf_find_key(g, "general.architecture");
-    if (arch >= 0 && gguf_get_kv_type(g, arch) == GGUF_TYPE_STRING) {
-        const std::string key = std::string(gguf_get_val_str(g, arch)) + ".block_count";
-        const int64_t kid = gguf_find_key(g, key.c_str());
+    const std::string arch = gguf_arch(g);
+    if (!arch.empty()) {
+        const int64_t kid = gguf_find_key(g, (arch + ".block_count").c_str());
         if (kid >= 0) gguf_int_any(g, kid, layers);
     }
     gguf_free(g);
     return (jint) layers;
 }
 
+// Metadata for the diagnostics sheet, read without allocating tensor memory.
+static jstring jni_probe(JNIEnv *env, jobject, jstring jpath) {
+    const std::string path = jstring_to_utf8(env, jpath);
+    gguf_init_params p{}; p.no_alloc = true; p.ctx = nullptr;
+    gguf_context *g = gguf_init_from_file(path.c_str(), p);
+    if (!g) return utf8_to_jstring(env, "unreadable");
+
+    std::string out = "arch=" + (gguf_arch(g).empty() ? std::string("unknown") : gguf_arch(g));
+    const std::string arch = gguf_arch(g);
+    int64_t v = 0;
+    if (!arch.empty()) {
+        const int64_t blocks = gguf_find_key(g, (arch + ".block_count").c_str());
+        if (blocks >= 0 && gguf_int_any(g, blocks, v)) out += ", layers=" + std::to_string(v);
+        const int64_t ctxk = gguf_find_key(g, (arch + ".context_length").c_str());
+        if (ctxk >= 0 && gguf_int_any(g, ctxk, v)) out += ", trained_ctx=" + std::to_string(v);
+    }
+    const int64_t ftk = gguf_find_key(g, "general.file_type");
+    if (ftk >= 0 && gguf_int_any(g, ftk, v)) out += ", file_type=" + std::to_string(v);
+    out += ", tensors=" + std::to_string((long long) gguf_get_n_tensors(g));
+    out += ", kv=" + std::to_string((long long) gguf_get_n_kv(g));
+    gguf_free(g);
+    return utf8_to_jstring(env, out);
+}
+
+struct ProgressState { int last_pct = -1; };
+
+static bool load_progress(float progress, void *user_data) {
+    auto *st = static_cast<ProgressState *>(user_data);
+    const int pct = (int) (progress * 100.0f);
+    if (st && pct >= st->last_pct + 10) { st->last_pct = pct; LOGi("load %d%%", pct); }
+    return true;   // never abort from here; cancellation is handled in Kotlin
+}
+
 static jlong jni_load(JNIEnv *env, jobject, jstring jpath,
-                      jint n_gpu_layers, jint n_ctx, jint n_threads, jint n_batch) {
+                      jint n_gpu_layers, jint n_ctx, jint n_threads, jint n_batch,
+                      jboolean use_mmap) {
     g_err.clear();
+    log_tail_clear();
     const std::string path = jstring_to_utf8(env, jpath);
 
+    ProgressState prog;
     llama_model_params mp = llama_model_default_params();
-    mp.n_gpu_layers = n_gpu_layers;
-    mp.use_mmap     = true;
-    mp.use_mlock    = false;
+    mp.n_gpu_layers       = n_gpu_layers;
+    mp.use_mmap           = use_mmap == JNI_TRUE;
+    mp.use_mlock          = false;
+    mp.progress_callback  = load_progress;
+    mp.progress_callback_user_data = &prog;
 
-    LOGi("load %s gpu=%d ctx=%d threads=%d batch=%d",
-         path.c_str(), n_gpu_layers, n_ctx, n_threads, n_batch);
+    LOGi("load %s gpu=%d ctx=%d threads=%d batch=%d mmap=%d",
+         path.c_str(), n_gpu_layers, n_ctx, n_threads, n_batch, (int) (use_mmap == JNI_TRUE));
 
     llama_model *model = llama_model_load_from_file(path.c_str(), mp);
     if (!model) {
         set_err(n_gpu_layers > 0
-            ? "The GPU backend could not load this model."
-            : "llama.cpp could not load the weights. The file may be corrupt, an unsupported architecture, or too large for this phone's memory.");
+            ? "The GPU backend refused this model."
+            : "llama.cpp refused the weights.");
         return 0;
     }
 
@@ -402,7 +484,8 @@ static const JNINativeMethod kMethods[] = {
     {"nativeBackends",      "()Ljava/lang/String;",        (void *) jni_backends},
     {"nativeSupportsGpu",   "()Z",                         (void *) jni_supports_gpu},
     {"nativeLayerCount",    "(Ljava/lang/String;)I",       (void *) jni_layer_count},
-    {"nativeLoad",          "(Ljava/lang/String;IIII)J",   (void *) jni_load},
+    {"nativeProbe",         "(Ljava/lang/String;)Ljava/lang/String;", (void *) jni_probe},
+    {"nativeLoad",          "(Ljava/lang/String;IIIIZ)J",  (void *) jni_load},
     {"nativeFree",          "(J)V",                        (void *) jni_free},
     {"nativeModelInfo",     "(J)Ljava/lang/String;",       (void *) jni_model_info},
     {"nativeApplyTemplate", "(J[Ljava/lang/String;[Ljava/lang/String;)Ljava/lang/String;", (void *) jni_apply_template},

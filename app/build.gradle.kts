@@ -10,6 +10,13 @@ val vulkanIncludeDir = project.findProperty("vulkanIncludeDir")?.toString()?.tak
 // calls find_package(SPIRV-Headers CONFIG REQUIRED); without this it fails at
 // configure time before a single file compiles.
 val vulkanSpirvDir = project.findProperty("vulkanSpirvDir")?.toString()?.takeIf { it.isNotBlank() }
+// vkGetPhysicalDeviceFeatures2 is Vulkan 1.1 (promoted from KHR in API 29).
+// The NDK sysroot's API-26 libvulkan.so does not export it, so the linker
+// errors with "undefined symbol". Pass the API-29 stub explicitly so all
+// Vulkan 1.1 symbols resolve at link time. minSdk stays 26; ggml-vulkan
+// checks the runtime version and throws if < 1.2, which we catch and route
+// to CPU.
+val vulkanLibrary = project.findProperty("vulkanLibrary")?.toString()?.takeIf { it.isNotBlank() }
 val abisProp = project.findProperty("abis")?.toString()?.takeIf { it.isNotBlank() }
     ?: if (enableVulkan) "arm64-v8a" else "arm64-v8a,x86_64"
 val abiList = abisProp.split(",").map { it.trim() }.filter { it.isNotEmpty() }
@@ -55,6 +62,11 @@ android {
                     args += "-DVulkan_INCLUDE_DIR=$vulkanIncludeDir"
                 if (enableVulkan && vulkanSpirvDir != null)
                     args += "-DSPIRV-Headers_DIR=$vulkanSpirvDir"
+                // Link against API-29 libvulkan.so to satisfy Vulkan 1.1 symbols.
+                // Without this the linker resolves from the minSdk (API 26) stub
+                // which is missing vkGetPhysicalDeviceFeatures2 and friends.
+                if (enableVulkan && vulkanLibrary != null)
+                    args += "-DVulkan_LIBRARY=$vulkanLibrary"
                 arguments += args
                 cppFlags += listOf("-std=c++17", "-fexceptions", "-frtti")
             }

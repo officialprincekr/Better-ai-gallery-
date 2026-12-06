@@ -141,7 +141,7 @@ class MainActivity : AppCompatActivity() {
     private fun restoreLastModel() {
         val last = store.lastModel() ?: return
         val died = prefs.getString(KEY_LOADING, null)
-        prefs.edit().remove(KEY_LOADING).apply()
+        prefs.edit().remove(KEY_LOADING).commit()
 
         modelPath = last.absolutePath
 
@@ -312,10 +312,11 @@ class MainActivity : AppCompatActivity() {
             genJob?.cancelAndJoin()
             loadMutex.withLock {
                 // Survives a process kill; cleared as soon as the call returns,
-                // however it returned.
-                prefs.edit().putString(KEY_LOADING, path).apply()
+                // however it returned. This must be synchronous: apply() can be
+                // lost if Android kills the process during the native load.
+                prefs.edit().putString(KEY_LOADING, path).commit()
                 val r = withContext(Dispatchers.Default) { engine.load(path, want) }
-                prefs.edit().remove(KEY_LOADING).apply()
+                prefs.edit().remove(KEY_LOADING).commit()
 
                 b.btnImport.isEnabled = true
                 b.btnSend.isEnabled = r.ok

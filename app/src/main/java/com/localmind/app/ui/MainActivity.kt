@@ -516,7 +516,7 @@ class MainActivity : AppCompatActivity() {
         AlertDialog.Builder(this).setTitle(title).setMessage(msg)
             .setPositiveButton(android.R.string.ok, null).show()
 
-    private fun toast(s: String) = Toast.makeText(this, Toast.LENGTH_SHORT).show()
+    private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
 
     override fun onDestroy() {
         engine.stop()

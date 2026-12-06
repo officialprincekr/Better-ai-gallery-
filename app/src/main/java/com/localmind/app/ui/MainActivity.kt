@@ -5,6 +5,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Color
+import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -56,17 +57,29 @@ class MainActivity : AppCompatActivity() {
     private var diagnostics = ""
     private val history = mutableListOf<Turn>()
 
+    /** System bar and IME insets, kept apart so either can update alone. */
+    private var barTop = 0
+    private var barBottom = 0
+    private var imeBottom = 0
+    private var measuredKeyboard = 0
+
     private val picker = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri -> uri?.let { importModel(it) } }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        WindowCompat.setDecorFitsSystemWindows(window, false)
+        // Edge to edge only where IME insets are actually reported. Below API 30
+        // turning decor fitting off also disables the adjustResize behaviour that
+        // lifts the composer, which left the input bar stuck at the bottom.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            WindowCompat.setDecorFitsSystemWindows(window, false)
+        }
         b = ActivityMainBinding.inflate(layoutInflater)
         setContentView(b.root)
         setSupportActionBar(b.toolbar)
         applyInsets()
+        installKeyboardFallback()
 
         store = ModelStore(this)
         engine.init()
@@ -85,23 +98,63 @@ class MainActivity : AppCompatActivity() {
         b.etInput.setOnEditorActionListener { _, actionId, _ ->
             if (actionId == EditorInfo.IME_ACTION_SEND) { onSend(); true } else false
         }
+        // Focusing the field must bring the newest message and the composer into
+        // view together, not just open the keyboard over them.
+        b.etInput.setOnFocusChangeListener { _, hasFocus ->
+            if (hasFocus) b.root.postDelayed({ scrollChatToEnd() }, 250)
+        }
 
         store.lastModel()?.let { modelPath = it.absolutePath; reload() }
     }
 
+    // ------------------------------------------------------------- insets
+
     /**
-     * Adding the IME inset to the root's bottom padding is what keeps the
-     * composer above the keyboard. adjustResize alone is not dependable once
-     * the window draws edge to edge.
+     * On API 30 and above the IME inset is authoritative. Older releases resize
+     * the window instead, so only the system bars are padded there.
      */
     private fun applyInsets() {
-        ViewCompat.setOnApplyWindowInsetsListener(b.root) { view, insets ->
+        ViewCompat.setOnApplyWindowInsetsListener(b.root) { _, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
-            val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
-            view.updatePadding(top = bars.top, bottom = maxOf(bars.bottom, ime.bottom))
+            barTop = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) bars.top else 0
+            barBottom = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) bars.bottom else 0
+            imeBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+            applyBottomPadding()
             insets
         }
     }
+
+    /**
+     * Some keyboards, and some manufacturer skins, report a zero IME inset even
+     * on recent releases. Measuring the visible window frame catches those, so
+     * the composer is never left under the keyboard.
+     */
+    private fun installKeyboardFallback() {
+        b.root.viewTreeObserver.addOnGlobalLayoutListener {
+            val visible = Rect()
+            b.root.getWindowVisibleDisplayFrame(visible)
+            val screenHeight = b.root.rootView.height
+            val hidden = screenHeight - visible.bottom
+            val measured = if (hidden > screenHeight * 0.15) hidden else 0
+            if (measured != measuredKeyboard) {
+                measuredKeyboard = measured
+                applyBottomPadding()
+                if (measured > 0) scrollChatToEnd()
+            }
+        }
+    }
+
+    private fun applyBottomPadding() {
+        val keyboard = maxOf(imeBottom, measuredKeyboard)
+        val bottom = if (keyboard > 0) keyboard else barBottom
+        b.root.updatePadding(top = barTop, bottom = bottom)
+    }
+
+    private fun scrollChatToEnd() {
+        b.webChat.evaluateJavascript("if(window.scrollToEnd)scrollToEnd();", null)
+    }
+
+    // ------------------------------------------------------------- setup
 
     private fun setupAcceleratorSpinner() {
         // A CPU-only APK cannot honour the GPU entries. Offering them would
@@ -238,6 +291,8 @@ class MainActivity : AppCompatActivity() {
                 if (sb.isBlank()) streamAssistant("_(no output, try a shorter question)_")
                 else history.add(Turn("assistant", sb.toString()))
             } finally {
+                // Finalises any equation that was held back mid stream.
+                b.webChat.evaluateJavascript("if(window.finishLast)finishLast();", null)
                 b.btnStop.isEnabled = false
                 b.btnSend.isEnabled = engine.isLoaded
             }
@@ -313,7 +368,19 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showDiagnostics() {
-        if (diagnostics.isBlank()) { toast(getString(R.string.import_first)); return }
+        if (diagnostics.isBlank()) {
+            // With no model loaded the card doubles as the renderer check, so
+            // maths support can be confirmed before any download finishes.
+            AlertDialog.Builder(this)
+                .setTitle(R.string.diagnostics_title)
+                .setMessage("No model is loaded yet.\n\nRun the maths renderer self test instead?")
+                .setPositiveButton("Self test") { _, _ ->
+                    b.webChat.evaluateJavascript("if(window.selfTest)selfTest();", null)
+                }
+                .setNegativeButton(R.string.diagnostics_close, null)
+                .show()
+            return
+        }
         AlertDialog.Builder(this)
             .setTitle(R.string.diagnostics_title)
             .setMessage(diagnostics)

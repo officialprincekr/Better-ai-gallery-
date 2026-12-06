@@ -25,6 +25,30 @@ require "assets/katex/katex.min.css"
 require "assets/marked.min.js"
 require "assets/purify.min.js"
 
+# KaTeX draws nothing legible without its own fonts, and a missing font file
+# looks like a rendering bug rather than a packaging one.
+FONTS="$(echo "$LISTING" | grep -c 'assets/katex/fonts/.*\.woff2' || true)"
+[ "$FONTS" -ge 10 ] || { echo "ERROR: only $FONTS KaTeX fonts packaged" >&2; exit 1; }
+echo "  ok  ${FONTS} KaTeX fonts"
+
+# The renderer previously called an auto-render plugin that was never bundled,
+# so every equation silently fell through and printed as raw LaTeX. Rendering
+# must be done by this file itself.
+CHAT="$(unzip -p "$APK" assets/chat.html)"
+grep -q 'katex.renderToString' <<<"$CHAT" || {
+  echo "ERROR: chat.html never calls katex.renderToString; equations cannot render" >&2
+  exit 1
+}
+grep -q 'renderMathInElement' <<<"$CHAT" && {
+  echo "ERROR: chat.html still depends on the auto-render plugin" >&2
+  exit 1
+}
+for fn in addMessage updateLast finishLast scrollToEnd selfTest; do
+  grep -q "function $fn" <<<"$CHAT" || {
+    echo "ERROR: chat.html is missing the $fn bridge function" >&2; exit 1; }
+done
+echo "  ok  chat.html renders maths locally and exposes every bridge function"
+
 # A dependency on libc++_shared.so that is not packaged is the classic cause of
 # UnsatisfiedLinkError on a device that looks fine in CI.
 READELF="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"

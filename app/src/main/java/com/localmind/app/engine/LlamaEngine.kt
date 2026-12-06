@@ -108,6 +108,13 @@ class LlamaEngine {
     var activeMmap: Boolean = true; private set
     var lastProbe: String = ""; private set
 
+    // Reported in the diagnostics sheet so the GPU split is visible: how many
+    // transformer blocks the model has, how many layers the chosen mode asked
+    // the GPU for, and how many actually fit in free RAM after headroom.
+    var modelLayers: Int = 0; private set
+    var requestedGpuLayers: Int = 0; private set
+    var fitGpuLayers: Int = 0; private set
+
     fun init() {
         if (loadError != null) return
         nativeInit()
@@ -129,8 +136,19 @@ class LlamaEngine {
      *   - a smaller context and batch, for a device that cannot spare the KV cache
      *   - direct reads instead of mmap, for storage that refuses a large mapping
      *   - CPU placement, for a GPU driver that rejects the model
+     *
+     * [freeRamBytes] and [fileBytes] bound how many layers may be offloaded to
+     * the GPU. GPU-side buffers are not paged out the way mapped CPU weights
+     * are, so requesting more layers than fit in free memory gets the whole
+     * process killed by Android with no error. The request is capped to what
+     * fits; the rest of the model stays on CPU.
      */
-    fun load(path: String, accelerator: Accelerator): LoadResult {
+    fun load(
+        path: String,
+        accelerator: Accelerator,
+        freeRamBytes: Long = Long.MAX_VALUE,
+        fileBytes: Long = 0L,
+    ): LoadResult {
         loadError?.let {
             return LoadResult(false, 0, 0, "", "Inference library unavailable: $it", false)
         }
@@ -142,24 +160,46 @@ class LlamaEngine {
             return LoadResult(false, 0, 0, "", nativeLastError(), false)
         }
         val nLayer = if (layers == 0) 32 else layers
-        val wanted = when (accelerator) {
+        modelLayers = nLayer
+
+        // Estimate the per-layer memory cost from the file and the block count.
+        // This overcounts for large-vocab models (the embedding table is folded
+        // in), which is the safe direction: it offloads fewer layers rather than
+        // one too many. +1 covers the output layer that GPU mode also offloads.
+        val perLayer = if (fileBytes > 0L && nLayer > 0) fileBytes / nLayer else 0L
+        val gpuHeadroom = 640L shl 20 // Vulkan instance + staging + compute buffer
+        val fit = if (perLayer > 0L)
+            (((freeRamBytes - gpuHeadroom) / perLayer).toInt()).coerceIn(0, nLayer + 1)
+        else
+            nLayer + 1
+        fitGpuLayers = fit
+
+        val requested = when (accelerator) {
             Accelerator.CPU -> 0
             Accelerator.GPU -> nLayer + 1          // +1 also offloads the output layer
             Accelerator.CPU_GPU -> (nLayer / 2).coerceAtLeast(1)
         }
+        requestedGpuLayers = requested
+
+        // Never ask for more GPU layers than fit. CPU mode stays at 0.
+        val wanted = if (requested == 0) 0 else minOf(requested, fit)
         val threads = recommendedThreads()
 
         data class Attempt(val gpu: Int, val ctx: Int, val batch: Int, val mmap: Boolean)
 
         val attempts = buildList {
-            add(Attempt(wanted, 2048, 256, true))
-            add(Attempt(wanted, 1024, 128, true))
-            add(Attempt(wanted, 1024, 128, false))
             if (wanted > 0) {
-                add(Attempt(0, 2048, 256, true))
-                add(Attempt(0, 1024, 128, true))
-                add(Attempt(0, 1024, 128, false))
+                // Small ubatch keeps the Vulkan compute buffer down; start low on
+                // context too, since offloaded KV also lives in GPU memory.
+                add(Attempt(wanted, 1024, 64, true))
+                add(Attempt(wanted, 512, 64, true))
+                val fewer = (wanted / 2).coerceAtLeast(1)
+                if (fewer < wanted) add(Attempt(fewer, 1024, 64, true))
             }
+            // CPU fallbacks always follow, so a GPU that cannot fit still runs.
+            add(Attempt(0, 2048, 256, true))
+            add(Attempt(0, 1024, 128, true))
+            add(Attempt(0, 1024, 128, false))
         }.distinct()
 
         val errors = linkedSetOf<String>()
@@ -177,7 +217,7 @@ class LlamaEngine {
                     contextSize = a.ctx,
                     info = nativeModelInfo(h),
                     error = "",
-                    fellBackToCpu = wanted > 0 && a.gpu == 0,
+                    fellBackToCpu = requested > 0 && a.gpu == 0,
                 )
             }
             val where = if (a.gpu > 0) "GPU x${a.gpu}" else "CPU"

@@ -123,6 +123,9 @@ jobs:
           echo "sdk.dir=$SDK" > local.properties
           echo "ANDROID_NDK_HOME=$SDK/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
           echo "GLSLC=$SDK/ndk/${NDK_VERSION}/shader-tools/linux-x86_64/glslc" >> "$GITHUB_ENV"
+          # vkGetPhysicalDeviceFeatures2 is Vulkan 1.1 core and first appears
+          # in Android's API-29 loader stub. The GPU variant has minSdk 29.
+          echo "VULKAN_LIB=$SDK/ndk/${NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/29/libvulkan.so" >> "$GITHUB_ENV"
 
       - name: Fetch pinned llama.cpp
         run: bash scripts/fetch_llama_cpp.sh
@@ -134,7 +137,9 @@ jobs:
         run: |
           set -eu
           test -x "$GLSLC"
+          test -f "$VULKAN_LIB"
           "$GLSLC" --version | head -2
+          echo "Vulkan loader stub: $VULKAN_LIB"
           git clone --depth 1 --branch "$VK_SDK_TAG" https://github.com/KhronosGroup/Vulkan-Headers /tmp/vkh
           # ggml-vulkan v1.1.1: find_package(SPIRV-Headers CONFIG REQUIRED).
           # Header-only; install it so a SPIRV-HeadersConfig.cmake exists.
@@ -157,7 +162,8 @@ jobs:
           set -o pipefail
           gradle :app:assembleDebug --no-daemon --stacktrace -PenableVulkan=true \
             -PvulkanGlslc="$GLSLC" -PvulkanIncludeDir=/tmp/vkh/include \
-            -PvulkanSpirvDir="$SPIRV_DIR" 2>&1 | tee /tmp/build.log
+            -PvulkanSpirvDir="$SPIRV_DIR" -PvulkanLibrary="$VULKAN_LIB" \
+            2>&1 | tee /tmp/build.log
 
       - name: Expose exact build failure
         if: failure()

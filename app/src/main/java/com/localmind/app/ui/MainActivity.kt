@@ -1,9 +1,11 @@
 package com.localmind.app.ui
 
 import android.app.ActivityManager
+import android.app.ApplicationExitInfo
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Rect
 import android.net.Uri
@@ -55,6 +57,9 @@ class MainActivity : AppCompatActivity() {
          * means the process was killed rather than that the load failed.
          */
         const val KEY_LOADING = "loading_path"
+
+        /** Mode of the load that was in flight, for the post-kill report. */
+        const val KEY_LOADING_MODE = "loading_mode"
 
         /**
          * Advisory memory estimate only. GGUF weights are memory-mapped, so
@@ -141,31 +146,86 @@ class MainActivity : AppCompatActivity() {
     private fun restoreLastModel() {
         val last = store.lastModel() ?: return
         val died = prefs.getString(KEY_LOADING, null)
-        prefs.edit().remove(KEY_LOADING).commit()
+        val diedMode = prefs.getString(KEY_LOADING_MODE, null)
+        prefs.edit().remove(KEY_LOADING).remove(KEY_LOADING_MODE).commit()
 
         modelPath = last.absolutePath
 
         if (died == last.absolutePath) {
+            val exit = lastExitReason()
+            val advice = killedAdvice(last, diedMode, exit)
+            // Keep the report so the Copy button works after a kill, when no
+            // load ever finished to build normal diagnostics.
+            diagnostics = killedDiagnostics(last, diedMode, exit)
             b.tvModel.text = getString(R.string.load_killed_short)
-            alert(getString(R.string.load_killed_title), killedAdvice(last))
+            alert(getString(R.string.load_killed_title), advice)
             return
         }
         reload()
     }
 
+    /**
+     * Android's own record of why the previous process ended. This is the
+     * evidence that separates a low-memory kill (needs fewer GPU layers) from
+     * a native crash inside the GPU driver (needs GPU mode disabled on this
+     * device), which look identical from inside the app.
+     */
+    private fun lastExitReason(): String {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return "not available (needs Android 11 or newer)"
+        }
+        val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        val info = runCatching {
+            am.getHistoricalProcessExitReasons(packageName, 0, 1).firstOrNull()
+        }.getOrNull() ?: return "not recorded by Android"
+
+        val reason = when (info.reason) {
+            ApplicationExitInfo.REASON_LOW_MEMORY -> "LOW MEMORY (Android killed it to free RAM)"
+            ApplicationExitInfo.REASON_CRASH_NATIVE -> "NATIVE CRASH (engine or GPU driver)"
+            ApplicationExitInfo.REASON_CRASH -> "JAVA CRASH"
+            ApplicationExitInfo.REASON_SIGNALED -> "KILLED BY SIGNAL"
+            ApplicationExitInfo.REASON_ANR -> "NOT RESPONDING"
+            ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE -> "EXCESSIVE RESOURCE USE"
+            ApplicationExitInfo.REASON_USER_REQUESTED -> "CLOSED BY USER"
+            ApplicationExitInfo.REASON_EXIT_SELF -> "EXITED ITSELF"
+            ApplicationExitInfo.REASON_OTHER -> "OTHER"
+            else -> "code ${info.reason}"
+        }
+        return buildString {
+            append(reason)
+            append("\nSignal/status: ${info.status}")
+            info.description?.takeIf { it.isNotBlank() }?.let { append("\nDetail: $it") }
+            append("\nMemory at exit: PSS ${fmt(info.pss * 1024)}, RSS ${fmt(info.rss * 1024)}")
+        }
+    }
+
     /** Explains a process kill, which leaves no engine error to quote. */
-    private fun killedAdvice(f: File): String = buildString {
+    private fun killedAdvice(f: File, mode: String?, exit: String): String = buildString {
         append("Loading ")
         append(f.name)
         append(" (")
         append(fmt(f.length()))
-        append(") closed LocalMind last time.\n\n")
-        append("Android removes an app that asks for more memory than the phone ")
-        append("can give, without reporting an error first. This phone has ")
+        append(")")
+        if (mode != null) append(" in $mode mode")
+        append(" closed LocalMind last time.\n\n")
+        append("Android's reason:\n")
+        append(exit)
+        append("\n\nThis phone has ")
         append(fmt(freeRam()))
         append(" free right now.\n\n")
         append("LocalMind has not re-opened that model, so the app stays usable. ")
-        append("You can select it again to retry, or import a smaller model if it keeps closing the app.")
+        append("Tap the model card and press Copy to send this report.")
+    }
+
+    private fun killedDiagnostics(f: File, mode: String?, exit: String): String = buildString {
+        append("LocalMind ${BuildConfig.VERSION_NAME}\n")
+        append("Build: ${if (BuildConfig.VULKAN_COMPILED) "GPU (Vulkan) + CPU" else "CPU only"}\n")
+        append("Device: ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE}\n")
+        append("RAM: ${fmt(totalRam())} total, ${fmt(freeRam())} free\n")
+        append("Vulkan: ${vulkanVersion()}\n\n")
+        append("Model: ${f.name} (${fmt(f.length())})\n")
+        append("Mode when it died: ${mode ?: "unknown"}\n\n")
+        append("Previous exit:\n$exit")
     }
 
     /** Conservative advisory estimate, not a load limit. */
@@ -299,9 +359,9 @@ class MainActivity : AppCompatActivity() {
 
         // GGUF weights are memory-mapped and paged on demand. A file can be
         // larger than ActivityManager.availMem and still load successfully, as
-        // these Gemma 4 test models already proved on this device. Keep memory
-        // numbers for diagnostics, but let llama.cpp and its smaller-context /
-        // direct-read fallbacks make the real decision.
+        // these Gemma 4 test models already proved on this device. CPU mode is
+        // never gated. GPU buffers are not evictable, so the engine caps the
+        // number of offloaded layers to what free RAM can hold.
         b.tvModel.text = getString(R.string.loading_model, f.name, want.label())
         b.tvStats.text = ""
         b.btnSend.isEnabled = false
@@ -314,17 +374,22 @@ class MainActivity : AppCompatActivity() {
                 // Survives a process kill; cleared as soon as the call returns,
                 // however it returned. This must be synchronous: apply() can be
                 // lost if Android kills the process during the native load.
-                prefs.edit().putString(KEY_LOADING, path).commit()
-                val r = withContext(Dispatchers.Default) { engine.load(path, want) }
-                prefs.edit().remove(KEY_LOADING).commit()
+                prefs.edit()
+                    .putString(KEY_LOADING, path)
+                    .putString(KEY_LOADING_MODE, want.label())
+                    .commit()
+                val free = freeRam()
+                val size = f.length()
+                val r = withContext(Dispatchers.Default) { engine.load(path, want, free, size) }
+                prefs.edit().remove(KEY_LOADING).remove(KEY_LOADING_MODE).commit()
 
                 b.btnImport.isEnabled = true
                 b.btnSend.isEnabled = r.ok
-                diagnostics = buildDiagnostics(f, r)
+                diagnostics = buildDiagnostics(f, r, free)
                 b.tvModel.text = when {
                     !r.ok -> getString(R.string.load_failed_short)
                     r.gpuLayers > 0 ->
-                        "${f.name}  ·  ${r.gpuLayers} layers on GPU  ·  ctx ${r.contextSize}"
+                        "${f.name}  ·  ${r.gpuLayers}/${engine.modelLayers} layers on GPU  ·  ctx ${r.contextSize}"
                     else ->
                         "${f.name}  ·  CPU, ${engine.activeThreads} threads  ·  ctx ${r.contextSize}"
                 }
@@ -389,28 +454,6 @@ class MainActivity : AppCompatActivity() {
 
     // ------------------------------------------------------------- diagnostics
 
-    private fun tooBigAdvice(f: File, needed: Long, free: Long): String = buildString {
-        append(f.name)
-        append(" is ")
-        append(fmt(f.length()))
-        append(". A conservative estimate is ")
-        append(fmt(needed))
-        append(", while Android reports ")
-        append(fmt(free))
-        append(" available.\n\n")
-        append("This is advisory only because mapped GGUF weights are paged on demand. ")
-        append("LocalMind will still let llama.cpp attempt the load and fall back to a smaller context.")
-    }
-
-    private fun tooBigDiagnostics(f: File, needed: Long, free: Long): String = buildString {
-        append("LocalMind ${BuildConfig.VERSION_NAME}\n")
-        append("Device: ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE}\n")
-        append("RAM: ${fmt(totalRam())} total, ${fmt(free)} free\n\n")
-        append("Model: ${f.name} (${fmt(f.length())})\n")
-        append("Conservative estimate: ${fmt(needed)}\n")
-        append("Advisory only: mapped GGUF weights may still load successfully.")
-    }
-
     /**
      * llama.cpp's own message leads. The suggestions that follow are filtered
      * to the ones this failure and this device actually support, so the dialog
@@ -442,18 +485,21 @@ class MainActivity : AppCompatActivity() {
         if (engine.lastProbe.isNotBlank()) append("\nContents: ${engine.lastProbe}")
     }
 
-    private fun buildDiagnostics(f: File, r: LoadResult): String = buildString {
+    private fun buildDiagnostics(f: File, r: LoadResult, freeAtLoad: Long): String = buildString {
         append("LocalMind ${BuildConfig.VERSION_NAME}\n")
         append("Build: ${if (BuildConfig.VULKAN_COMPILED) "GPU (Vulkan) + CPU" else "CPU only"}\n")
         append("Device: ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE}\n")
         append("ABI: ${Build.SUPPORTED_ABIS.joinToString()}\n")
         append("Cores: ${Runtime.getRuntime().availableProcessors()}\n")
-        append("RAM: ${fmt(totalRam())} total, ${fmt(freeRam())} free\n")
+        append("RAM: ${fmt(totalRam())} total, ${fmt(freeRam())} free (${fmt(freeAtLoad)} at load)\n")
+        append("Vulkan: ${vulkanVersion()}\n")
         append("Backends: ${engine.backendList}\n")
         append("GPU offload supported: ${engine.supportsGpu()}\n\n")
         append("Model: ${f.name} (${fmt(f.length())})\n")
         append("Contents: ${engine.lastProbe.ifBlank { "not probed" }}\n")
         append("Requested: ${accelerator.label()}\n")
+        append("GPU layers: model ${engine.modelLayers}, requested ${engine.requestedGpuLayers}, ")
+        append("fit in free RAM ${engine.fitGpuLayers}, loaded ${r.gpuLayers}\n")
         append("Loaded: ${r.ok}\n")
         if (r.ok) {
             append("Running: ${r.gpuLayers} GPU layers, context ${r.contextSize}, ")
@@ -491,6 +537,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ------------------------------------------------------------- helpers
+
+    /** The device's Vulkan hardware version as Android declares it. */
+    private fun vulkanVersion(): String {
+        val feature = packageManager.systemAvailableFeatures.firstOrNull {
+            it.name == PackageManager.FEATURE_VULKAN_HARDWARE_VERSION
+        } ?: return "not declared"
+        val v = feature.version
+        return "${v shr 22}.${(v shr 12) and 0x3ff}"
+    }
 
     private fun memInfo(): ActivityManager.MemoryInfo {
         val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager

@@ -164,6 +164,10 @@ struct Session {
     // because it might still be the start of a chat-template end-of-turn
     // marker (see find_stop_marker / partial_marker_suffix_len below).
     std::string hold;
+    // Short label describing which devices the engine was told to use for
+    // this session (reported by jni_model_info for the diagnostics sheet).
+    std::string device_label;
+    bool offload_disabled = false;
 };
 
 static void log_cb(ggml_log_level level, const char *text, void *) {
@@ -289,8 +293,32 @@ static jlong jni_load(JNIEnv *env, jobject, jstring jpath,
     mp.load_mode = (use_mmap == JNI_TRUE) ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE;
     mp.progress_callback = load_progress;
     mp.progress_callback_user_data = &prog;
-    LOGi("load %s gpu=%d ctx=%d threads=%d batch=%d mmap=%d",
-         path.c_str(), n_gpu_layers, n_ctx, n_threads, n_batch, (int) (use_mmap == JNI_TRUE));
+
+    // CPU mode must mean CPU only, even in a GPU-capable APK. Leaving
+    // mp.devices at NULL lets llama.cpp register every available backend,
+    // which on this build means Vulkan. The Vulkan backend then allocates
+    // host-shared buffers from the same mobile RAM pool the mapped weights
+    // page into, and the same model that fits in the CPU-only APK is killed
+    // by Android's low-memory killer here. Pinning devices to {CPU, NULL}
+    // keeps the Vulkan device out of the scheduler for this session.
+    // The list is copied by llama.cpp internally, so a local array is enough.
+    ggml_backend_dev_t cpu_devices[2] = { nullptr, nullptr };
+    std::string device_label;
+    if (n_gpu_layers == 0) {
+        cpu_devices[0] = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        if (cpu_devices[0]) {
+            mp.devices = cpu_devices;
+            device_label = "CPU only";
+        } else {
+            device_label = "all available (CPU device lookup failed)";
+        }
+    } else {
+        device_label = (n_gpu_layers > 0 ? "all available (GPU preferred)" : "all available");
+    }
+
+    LOGi("load %s gpu=%d ctx=%d threads=%d batch=%d mmap=%d devices=%s",
+         path.c_str(), n_gpu_layers, n_ctx, n_threads, n_batch,
+         (int) (use_mmap == JNI_TRUE), device_label.c_str());
     llama_model *model = llama_model_load_from_file(path.c_str(), mp);
     if (!model) {
         set_err(n_gpu_layers > 0 ? "The GPU backend refused this model." : "llama.cpp refused the weights.");
@@ -302,6 +330,15 @@ static jlong jni_load(JNIEnv *env, jobject, jstring jpath,
     cp.n_ubatch = (uint32_t) n_batch;
     cp.n_threads = n_threads;
     cp.n_threads_batch = n_threads;
+    // Default offload_kqv / op_offload are true, which will push the KV cache
+    // and intermediate tensor ops onto the first GPU device available. In CPU
+    // mode this would re-introduce the Vulkan allocation the devices pin just
+    // avoided. Keep them on CPU.
+    const bool offload_disabled = (n_gpu_layers == 0);
+    if (offload_disabled) {
+        cp.offload_kqv = false;
+        cp.op_offload = false;
+    }
     llama_context *ctx = llama_init_from_model(model, cp);
     if (!ctx) {
         llama_model_free(model);
@@ -321,6 +358,8 @@ static jlong jni_load(JNIEnv *env, jobject, jstring jpath,
     s->n_ctx = (int) llama_n_ctx(ctx);
     s->n_batch = n_batch;
     s->batch = llama_batch_ext_init(ctx);
+    s->device_label = device_label;
+    s->offload_disabled = offload_disabled;
     if (!s->batch) {
         llama_sampler_free(smpl);
         llama_free(ctx);
@@ -347,7 +386,11 @@ static jstring jni_model_info(JNIEnv *env, jobject, jlong h) {
     if (!s) return utf8_to_jstring(env, "");
     char desc[256] = {0};
     llama_model_desc(s->model, desc, sizeof(desc));
-    return utf8_to_jstring(env, std::string(desc) + " | ctx " + std::to_string(s->n_ctx));
+    std::string out(desc);
+    out += " | ctx " + std::to_string(s->n_ctx);
+    out += " | devices: " + (s->device_label.empty() ? std::string("unknown") : s->device_label);
+    out += " | offload_kqv=" + std::string(s->offload_disabled ? "off" : "on");
+    return utf8_to_jstring(env, out);
 }
 
 static jstring jni_apply_template(JNIEnv *env, jobject, jlong h,

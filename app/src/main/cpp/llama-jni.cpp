@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstring>
 #include <deque>
 #include <mutex>
 #include <string>
@@ -159,6 +160,10 @@ struct Session {
     int n_done = 0;
     std::atomic<bool> stop{false};
     std::string pending;
+    // Text that has been decoded from tokens but not yet released to Java,
+    // because it might still be the start of a chat-template end-of-turn
+    // marker (see find_stop_marker / partial_marker_suffix_len below).
+    std::string hold;
 };
 
 static void log_cb(ggml_log_level level, const char *text, void *) {
@@ -397,6 +402,7 @@ static jint jni_start(JNIEnv *env, jobject, jlong h, jstring jprompt, jint n_pre
     if (!s) return -1;
     s->stop.store(false);
     s->pending.clear();
+    s->hold.clear();
     s->n_done = 0;
     s->n_predict = n_predict > 0 ? n_predict : 1024;
     const std::string prompt = jstring_to_utf8(env, jprompt);
@@ -429,10 +435,61 @@ static jint jni_start(JNIEnv *env, jobject, jlong h, jstring jprompt, jint n_pre
     return n_tok;
 }
 
+// --- Chat-template end-of-turn markers ------------------------------------
+// Several GGUFs use a template whose turn-end text is not registered as a
+// true EOG token in the vocab (llama_vocab_is_eog never fires for it), so
+// the model keeps "talking" and the raw marker gets printed to the user and
+// then echoed back from conversation history on every later turn. Every
+// production chat client works around this the same way: watch generated
+// text itself for known markers and cut there, rather than trusting the
+// tokenizer alone. This list covers ChatML, Gemma, Llama 3, Phi and the
+// generic sentence-end token used by many base models.
+static const char *const kStopMarkers[] = {
+    "<|im_end|>", "<|im_start|>", "<end_of_turn>", "<|eot_id|>",
+    "<|endoftext|>", "<|end|>", "</s>",
+    "<|user|>", "<|assistant|>", "<|system|>",
+};
+static constexpr size_t kStopMarkerCount = sizeof(kStopMarkers) / sizeof(kStopMarkers[0]);
+// One more than the longest marker above ("<|endoftext|>", "<|assistant|>" = 13 chars).
+static constexpr size_t kMaxMarkerLen = 14;
+
+// Earliest position in `text` where a full marker starts, or npos if none.
+static size_t find_stop_marker(const std::string &text) {
+    size_t best = std::string::npos;
+    for (size_t i = 0; i < kStopMarkerCount; ++i) {
+        const size_t pos = text.find(kStopMarkers[i]);
+        if (pos != std::string::npos && (best == std::string::npos || pos < best)) best = pos;
+    }
+    return best;
+}
+
+// Length of the longest suffix of `text` that could still grow into a
+// marker (i.e. is itself a prefix of some marker). That suffix must be
+// withheld from the UI one more token in case the marker completes.
+static size_t partial_marker_suffix_len(const std::string &text) {
+    const size_t max_check = std::min(text.size(), kMaxMarkerLen - 1);
+    for (size_t len = max_check; len >= 1; --len) {
+        const std::string suf = text.substr(text.size() - len);
+        for (size_t i = 0; i < kStopMarkerCount; ++i) {
+            if (strncmp(kStopMarkers[i], suf.c_str(), len) == 0) return len;
+        }
+    }
+    return 0;
+}
+
 static jstring jni_next(JNIEnv *env, jobject, jlong h) {
     auto *s = reinterpret_cast<Session *>(h);
-    if (!s || s->stop.load()) return nullptr;
-    if (s->n_done >= s->n_predict || s->n_cur >= s->n_ctx - 4) return nullptr;
+    if (!s) return nullptr;
+    if (s->stop.load() || s->n_done >= s->n_predict || s->n_cur >= s->n_ctx - 4) {
+        // Flush anything still withheld (e.g. hit the token limit mid-marker-check)
+        // so nothing typed by the model is silently lost.
+        if (!s->hold.empty()) {
+            const std::string leftover = s->hold;
+            s->hold.clear();
+            return utf8_to_jstring(env, leftover);
+        }
+        return nullptr;
+    }
     const llama_token tok = llama_sampler_sample(s->smpl, s->ctx, -1);
     if (llama_vocab_is_eog(s->vocab, tok)) return nullptr;
     char piece[512];
@@ -445,12 +502,24 @@ static jstring jni_next(JNIEnv *env, jobject, jlong h) {
     }
     s->n_cur++;
     s->n_done++;
-    if (!s->pending.empty() && utf8_is_complete(s->pending)) {
-        jstring out = utf8_to_jstring(env, s->pending);
-        s->pending.clear();
-        return out;
+    if (s->pending.empty() || !utf8_is_complete(s->pending)) {
+        return utf8_to_jstring(env, "");
     }
-    return utf8_to_jstring(env, "");
+    s->hold += s->pending;
+    s->pending.clear();
+
+    const size_t marker_pos = find_stop_marker(s->hold);
+    if (marker_pos != std::string::npos) {
+        const std::string clean = s->hold.substr(0, marker_pos);
+        s->hold.clear();
+        s->stop.store(true); // end the turn here; next call returns nullptr
+        return utf8_to_jstring(env, clean);
+    }
+
+    const size_t keep = partial_marker_suffix_len(s->hold);
+    const std::string release = s->hold.substr(0, s->hold.size() - keep);
+    s->hold = s->hold.substr(s->hold.size() - keep);
+    return utf8_to_jstring(env, release); // may legitimately be ""
 }
 
 static void jni_stop(JNIEnv *, jobject, jlong h) {

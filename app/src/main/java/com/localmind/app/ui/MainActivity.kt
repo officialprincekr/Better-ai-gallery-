@@ -62,9 +62,8 @@ class MainActivity : AppCompatActivity() {
         const val KEY_LOADING_MODE = "loading_mode"
 
         // ggml-vulkan in the pinned llama.cpp v1.1.1 engine requires Vulkan
-        // 1.2. Check Android's packed VK_MAKE_VERSION value before asking the
-        // native backend anything GPU-specific; older drivers can abort the
-        // process during Vulkan initialisation instead of returning an error.
+        // 1.2: ggml_vk_instance_init() aborts the process below that, and a
+        // driver that reports less can fault inside its own 1.2 code paths.
         const val MIN_VULKAN_VERSION = (1 shl 22) or (2 shl 12)
 
         /**
@@ -126,12 +125,13 @@ class MainActivity : AppCompatActivity() {
         }
 
         // Capability detection is device-driven, not phone-model-driven. A GPU
-        // APK exposes acceleration on every phone whose advertised Vulkan API
-        // and llama.cpp backend both qualify, while older drivers get a safe
+        // APK exposes acceleration on every phone whose actual GPU driver and
+        // llama.cpp backend both qualify, while older drivers get a safe
         // CPU-only UI instead of a native crash.
         gpuCapability = detectGpuCapability()
         setupAcceleratorSpinner()
         setupWebView()
+        setGeneratingUi(false)
 
         b.modelCard.setOnClickListener { showDiagnostics() }
         b.btnImport.setOnClickListener { picker.launch(arrayOf("*/*")) }
@@ -300,9 +300,19 @@ class MainActivity : AppCompatActivity() {
     // ------------------------------------------------------------- setup
 
     /**
-     * Reads Android's device-wide Vulkan declaration without opening Vulkan.
-     * This matters because the pinned ggml-vulkan backend requires Vulkan 1.2
-     * and versions below that may abort natively instead of returning false.
+     * Decides whether this phone can really run the Vulkan backend.
+     *
+     * Two independent numbers are consulted and the lower one wins:
+     *
+     *  1. PackageManager's FEATURE_VULKAN_HARDWARE_VERSION, a platform-wide
+     *     declaration. It is cheap but optimistic: Android frequently reports
+     *     1.3 on devices whose GPU driver implements only 1.1.
+     *  2. The apiVersion each VkPhysicalDevice reports, read by the probe in
+     *     vulkan-probe.cpp using Vulkan 1.0 calls only. This is what the engine
+     *     actually has to run against, so it is authoritative.
+     *
+     * Relying on (1) alone is why a driver at 1.1.128 still saw GPU modes and
+     * then crashed. No phone model or GPU name appears anywhere in this logic.
      */
     private fun detectGpuCapability(): GpuCapability {
         if (!engine.vulkanCompiled) {
@@ -312,25 +322,36 @@ class MainActivity : AppCompatActivity() {
             return GpuCapability(false, "unknown", "unavailable because the inference library did not load")
         }
 
-        val feature = packageManager.systemAvailableFeatures.firstOrNull {
+        val declared = packageManager.systemAvailableFeatures.firstOrNull {
             it.name == PackageManager.FEATURE_VULKAN_HARDWARE_VERSION
-        }
-        if (feature == null || feature.version <= 0) {
-            return GpuCapability(false, "not declared", "unavailable because Android does not declare Vulkan support")
+        }?.version ?: 0
+        val driver = engine.deviceVulkanVersion()
+
+        if (declared <= 0 && driver <= 0) {
+            return GpuCapability(false, "not available", "unavailable because this device exposes no Vulkan GPU")
         }
 
-        val version = formatVulkanVersion(feature.version)
-        if (feature.version < MIN_VULKAN_VERSION) {
+        // The driver's own number decides when it is known; the declaration is
+        // only a fallback for a device where the probe could not open Vulkan.
+        val effective = if (driver > 0) driver else declared
+        val version = buildString {
+            append(if (driver > 0) "driver ${formatVulkanVersion(driver)}" else "driver unknown")
+            if (declared > 0) append(", Android declares ${formatVulkanVersion(declared)}")
+        }
+
+        if (effective < MIN_VULKAN_VERSION) {
             return GpuCapability(
                 false,
                 version,
-                "unavailable: Vulkan 1.2 or newer is required; this device declares $version",
+                "unavailable: llama.cpp's Vulkan backend needs Vulkan 1.2, and this GPU driver " +
+                    "reports ${formatVulkanVersion(effective)}. The app stays on CPU, which is " +
+                    "why GPU modes are not listed.",
             )
         }
 
         val backendReady = runCatching { engine.supportsGpu() }.getOrDefault(false)
         return if (backendReady) {
-            GpuCapability(true, version, "available (Vulkan $version, llama.cpp GPU backend ready)")
+            GpuCapability(true, version, "available ($version, llama.cpp GPU backend ready)")
         } else {
             GpuCapability(false, version, "unavailable: llama.cpp did not find a usable GPU backend")
         }
@@ -350,7 +371,7 @@ class MainActivity : AppCompatActivity() {
         b.spinnerBackend.isEnabled = labels.size > 1
 
         if (engine.vulkanCompiled && !gpuCapability.available) {
-            b.tvStats.text = "GPU ${gpuCapability.reason}"
+            b.tvStats.text = "GPU unavailable on this device"
         }
 
         b.spinnerBackend.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
@@ -451,7 +472,9 @@ class MainActivity : AppCompatActivity() {
                     .commit()
                 val free = freeRam()
                 val size = f.length()
+                val startedAt = SystemClock.elapsedRealtime()
                 val r = withContext(Dispatchers.Default) { engine.load(path, want, free, size) }
+                loadSeconds = (SystemClock.elapsedRealtime() - startedAt) / 1000.0
                 prefs.edit().remove(KEY_LOADING).remove(KEY_LOADING_MODE).commit()
 
                 b.btnImport.isEnabled = true
@@ -472,6 +495,22 @@ class MainActivity : AppCompatActivity() {
 
     // ------------------------------------------------------------- chat
 
+    private var loadSeconds = 0.0
+    private var lastFirstTokenSeconds = 0.0
+    private var lastTokensPerSecond = 0.0
+
+    /**
+     * Stop belongs to generation only, and an idle Stop button has repeatedly
+     * been read as "the app is stuck". Send is the opposite: enabled only when
+     * a model is loaded and nothing is being generated.
+     */
+    private fun setGeneratingUi(active: Boolean) {
+        b.btnStop.isEnabled = active
+        b.btnStop.visibility = if (active) View.VISIBLE else View.GONE
+        b.btnSend.visibility = if (active) View.GONE else View.VISIBLE
+        b.btnSend.isEnabled = !active && engine.isLoaded
+    }
+
     private fun onSend() {
         val text = b.etInput.text.toString().trim()
         if (text.isEmpty()) return
@@ -487,16 +526,24 @@ class MainActivity : AppCompatActivity() {
         val sb = StringBuilder()
         var tokens = 0
         val started = SystemClock.elapsedRealtime()
-        b.btnStop.isEnabled = true
-        b.btnSend.isEnabled = false
+        lastFirstTokenSeconds = 0.0
+        setGeneratingUi(true)
+        // A slow device can take tens of seconds before the first token. An
+        // empty bubble with no counter looks identical to a hang, so the wait
+        // is reported from the first second instead of from the first token.
+        b.tvStats.text = getString(R.string.generating_waiting)
 
         genJob = lifecycleScope.launch {
             try {
                 engine.generate(prompt).collect { piece ->
                     sb.append(piece)
                     tokens++
+                    if (tokens == 1) {
+                        lastFirstTokenSeconds =
+                            (SystemClock.elapsedRealtime() - started) / 1000.0
+                    }
                     streamAssistant(sb.toString())
-                    if (tokens % 4 == 0) updateStats(tokens, started)
+                    updateStats(tokens, started)
                 }
                 updateStats(tokens, started)
                 if (sb.isBlank()) streamAssistant("_(no output, try a shorter question)_")
@@ -504,8 +551,7 @@ class MainActivity : AppCompatActivity() {
             } finally {
                 // Finalises any equation that was held back mid stream.
                 b.webChat.evaluateJavascript("if(window.finishLast)finishLast();", null)
-                b.btnStop.isEnabled = false
-                b.btnSend.isEnabled = engine.isLoaded
+                setGeneratingUi(false)
             }
         }
     }
@@ -513,7 +559,12 @@ class MainActivity : AppCompatActivity() {
     private fun updateStats(tokens: Int, startedMs: Long) {
         val secs = (SystemClock.elapsedRealtime() - startedMs) / 1000.0
         val tps = if (secs > 0) tokens / secs else 0.0
-        b.tvStats.text = String.format(Locale.US, "%d tokens  ·  %.1f per second", tokens, tps)
+        lastTokensPerSecond = tps
+        b.tvStats.text = String.format(
+            Locale.US,
+            "%d tokens  ·  %.2f per second  ·  first token %.1fs",
+            tokens, tps, lastFirstTokenSeconds,
+        )
     }
 
     private fun addMessage(role: String, md: String) =
@@ -565,7 +616,8 @@ class MainActivity : AppCompatActivity() {
         append("RAM: ${fmt(totalRam())} total, ${fmt(freeRam())} free (${fmt(freeAtLoad)} at load)\n")
         append("Vulkan: ${gpuCapability.version}\n")
         append("GPU availability: ${gpuCapability.reason}\n")
-        append("Backends: ${engine.backendList}\n\n")
+        append("Backends: ${engine.backendList}\n")
+        append("GPU offload supported: ${engine.supportsGpu()}\n\n")
         append("Model: ${f.name} (${fmt(f.length())})\n")
         append("Contents: ${engine.lastProbe.ifBlank { "not probed" }}\n")
         append("Requested: ${accelerator.label()}\n")
@@ -575,6 +627,16 @@ class MainActivity : AppCompatActivity() {
         if (r.ok) {
             append("Running: ${r.gpuLayers} GPU layers, context ${r.contextSize}, ")
             append("${engine.activeThreads} threads, ${if (engine.activeMmap) "mapped" else "direct read"}\n")
+            append(String.format(Locale.US, "Load took: %.1f s\n", loadSeconds))
+            if (lastTokensPerSecond > 0.0) {
+                append(String.format(
+                    Locale.US,
+                    "Last reply: %.2f tokens/s, first token after %.1f s\n",
+                    lastTokensPerSecond, lastFirstTokenSeconds,
+                ))
+            } else {
+                append("Last reply: nothing generated yet\n")
+            }
             append(r.info)
             if (r.fellBackToCpu) append("\nNote: GPU was requested but the engine fell back to CPU.")
         }

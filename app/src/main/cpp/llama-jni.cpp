@@ -164,6 +164,10 @@ struct Session {
     // because it might still be the start of a chat-template end-of-turn
     // marker (see find_stop_marker / partial_marker_suffix_len below).
     std::string hold;
+    // True while the model is inside a reasoning span it does not intend the
+    // user to read (Gemma 4's <|channel>thought ... <channel|>). Text
+    // generated in this state is dropped instead of streamed to the UI.
+    bool in_thought = false;
     // Short label describing which devices the engine was told to use for
     // this session (reported by jni_model_info for the diagnostics sheet).
     std::string device_label;
@@ -390,6 +394,12 @@ static jstring jni_model_info(JNIEnv *env, jobject, jlong h) {
     out += " | ctx " + std::to_string(s->n_ctx);
     out += " | devices: " + (s->device_label.empty() ? std::string("unknown") : s->device_label);
     out += " | offload_kqv=" + std::string(s->offload_disabled ? "off" : "on");
+    // Which prompt format the engine will actually use. A model whose GGUF
+    // carries no template is formatted with chatml, and a model trained on a
+    // different format will answer poorly. This is the first line to read
+    // when a newly imported GGUF behaves oddly.
+    const char *tmpl = llama_model_chat_template(s->model, nullptr);
+    out += " | template: " + std::string(tmpl ? "from model" : "none, using chatml");
     return utf8_to_jstring(env, out);
 }
 
@@ -446,18 +456,39 @@ static jint jni_start(JNIEnv *env, jobject, jlong h, jstring jprompt, jint n_pre
     s->stop.store(false);
     s->pending.clear();
     s->hold.clear();
+    s->in_thought = false;
     s->n_done = 0;
     s->n_predict = n_predict > 0 ? n_predict : 1024;
     const std::string prompt = jstring_to_utf8(env, jprompt);
+
+    // The prompt arriving here has already been through the model's own chat
+    // template, and most modern templates emit the model's BOS text as their
+    // first characters. With parse_special=true that text becomes a real BOS
+    // token, so asking the tokenizer for add_special=true as well produced a
+    // prompt beginning with two BOS tokens. Models trained on exactly one
+    // degrade sharply from the duplicate: truncated, empty or off-topic
+    // answers. Tokenize the text as-is, then make sure the sequence carries
+    // exactly one leading BOS if, and only if, this vocab asks for one.
     int n_tok = -llama_tokenize(s->vocab, prompt.c_str(), (int) prompt.size(),
-                                nullptr, 0, true, true);
+                                nullptr, 0, false, true);
     if (n_tok <= 0) { set_err("Could not tokenize the prompt."); return -1; }
     std::vector<llama_token> toks(n_tok);
     if (llama_tokenize(s->vocab, prompt.c_str(), (int) prompt.size(),
-                       toks.data(), n_tok, true, true) < 0) {
+                       toks.data(), n_tok, false, true) < 0) {
         set_err("Could not tokenize the prompt.");
         return -1;
     }
+    const llama_token bos = llama_vocab_bos(s->vocab);
+    if (bos != LLAMA_TOKEN_NULL) {
+        if (llama_vocab_get_add_bos(s->vocab) && (toks.empty() || toks.front() != bos)) {
+            toks.insert(toks.begin(), bos);
+        }
+        while (toks.size() > 1 && toks[0] == bos && toks[1] == bos) {
+            toks.erase(toks.begin());
+        }
+    }
+    n_tok = (int) toks.size();
+
     const int room = s->n_ctx - 64;
     if (n_tok > room) {
         toks.erase(toks.begin(), toks.begin() + (n_tok - room));
@@ -485,16 +516,29 @@ static jint jni_start(JNIEnv *env, jobject, jlong h, jstring jprompt, jint n_pre
 // then echoed back from conversation history on every later turn. Every
 // production chat client works around this the same way: watch generated
 // text itself for known markers and cut there, rather than trusting the
-// tokenizer alone. This list covers ChatML, Gemma, Llama 3, Phi and the
-// generic sentence-end token used by many base models.
+// tokenizer alone. This list covers ChatML, Gemma 1-3, Gemma 4, Llama 3,
+// Phi and the generic sentence-end token used by many base models.
 static const char *const kStopMarkers[] = {
-    "<|im_end|>", "<|im_start|>", "<end_of_turn>", "<|eot_id|>",
+    "<|im_end|>", "<|im_start|>", "<end_of_turn>", "<start_of_turn>", "<|eot_id|>",
     "<|endoftext|>", "<|end|>", "</s>",
     "<|user|>", "<|assistant|>", "<|system|>",
+    // Gemma 4 replaced <start_of_turn>/<end_of_turn> with this pair, and ends
+    // a turn before a tool result is injected by the host application.
+    "<turn|>", "<|turn>", "<|tool_call>", "<tool_call|>",
+    "<|tool_response>", "<tool_response|>",
 };
 static constexpr size_t kStopMarkerCount = sizeof(kStopMarkers) / sizeof(kStopMarkers[0]);
-// One more than the longest marker above ("<|endoftext|>", "<|assistant|>" = 13 chars).
-static constexpr size_t kMaxMarkerLen = 14;
+
+// A reasoning span the model does not intend the user to read. Gemma 4 opens
+// one with <|channel>thought and closes it with <channel|>; its documentation
+// warns that a model may emit one even when thinking is switched off. Showing
+// it as the answer, or spending the whole token budget inside it, is exactly
+// what makes a reply look empty or nonsensical.
+static const char *const kThoughtOpen  = "<|channel>";
+static const char *const kThoughtClose = "<channel|>";
+
+// One more than the longest marker above ("<|tool_response>" = 16 chars).
+static constexpr size_t kMaxMarkerLen = 17;
 
 // Earliest position in `text` where a full marker starts, or npos if none.
 static size_t find_stop_marker(const std::string &text) {
@@ -506,18 +550,27 @@ static size_t find_stop_marker(const std::string &text) {
     return best;
 }
 
-// Length of the longest suffix of `text` that could still grow into a
-// marker (i.e. is itself a prefix of some marker). That suffix must be
-// withheld from the UI one more token in case the marker completes.
-static size_t partial_marker_suffix_len(const std::string &text) {
-    const size_t max_check = std::min(text.size(), kMaxMarkerLen - 1);
+// Length of the longest suffix of `text` that is a prefix of `marker`.
+static size_t partial_suffix_len(const std::string &text, const char *marker) {
+    const size_t mlen = strlen(marker);
+    if (mlen < 2 || text.empty()) return 0;
+    const size_t max_check = std::min(text.size(), mlen - 1);
     for (size_t len = max_check; len >= 1; --len) {
-        const std::string suf = text.substr(text.size() - len);
-        for (size_t i = 0; i < kStopMarkerCount; ++i) {
-            if (strncmp(kStopMarkers[i], suf.c_str(), len) == 0) return len;
-        }
+        if (strncmp(marker, text.c_str() + (text.size() - len), len) == 0) return len;
     }
     return 0;
+}
+
+// Length of the longest suffix of `text` that could still grow into any
+// marker. That suffix must be withheld from the UI one more token in case
+// the marker completes.
+static size_t partial_marker_suffix_len(const std::string &text) {
+    size_t best = 0;
+    for (size_t i = 0; i < kStopMarkerCount; ++i) {
+        best = std::max(best, partial_suffix_len(text, kStopMarkers[i]));
+    }
+    best = std::max(best, partial_suffix_len(text, kThoughtOpen));
+    return best;
 }
 
 static jstring jni_next(JNIEnv *env, jobject, jlong h) {
@@ -525,12 +578,14 @@ static jstring jni_next(JNIEnv *env, jobject, jlong h) {
     if (!s) return nullptr;
     if (s->stop.load() || s->n_done >= s->n_predict || s->n_cur >= s->n_ctx - 4) {
         // Flush anything still withheld (e.g. hit the token limit mid-marker-check)
-        // so nothing typed by the model is silently lost.
-        if (!s->hold.empty()) {
+        // so nothing typed by the model is silently lost. Text held inside an
+        // unterminated reasoning span is dropped: it was never meant to be read.
+        if (!s->hold.empty() && !s->in_thought) {
             const std::string leftover = s->hold;
             s->hold.clear();
             return utf8_to_jstring(env, leftover);
         }
+        s->hold.clear();
         return nullptr;
     }
     const llama_token tok = llama_sampler_sample(s->smpl, s->ctx, -1);
@@ -551,17 +606,44 @@ static jstring jni_next(JNIEnv *env, jobject, jlong h) {
     s->hold += s->pending;
     s->pending.clear();
 
-    const size_t marker_pos = find_stop_marker(s->hold);
-    if (marker_pos != std::string::npos) {
-        const std::string clean = s->hold.substr(0, marker_pos);
-        s->hold.clear();
-        s->stop.store(true); // end the turn here; next call returns nullptr
-        return utf8_to_jstring(env, clean);
+    // Walk the held text, peeling off reasoning spans and stopping at the
+    // first real end-of-turn marker. The loop matters because one token can
+    // close a thought and open the answer in the same step.
+    std::string release;
+    bool ended = false;
+    while (true) {
+        if (s->in_thought) {
+            const size_t close = s->hold.find(kThoughtClose);
+            if (close == std::string::npos) {
+                const size_t keep = partial_suffix_len(s->hold, kThoughtClose);
+                s->hold = s->hold.substr(s->hold.size() - keep);
+                break;
+            }
+            s->hold.erase(0, close + strlen(kThoughtClose));
+            s->in_thought = false;
+            continue;
+        }
+        const size_t stop_pos = find_stop_marker(s->hold);
+        const size_t open_pos = s->hold.find(kThoughtOpen);
+        if (stop_pos != std::string::npos &&
+            (open_pos == std::string::npos || stop_pos < open_pos)) {
+            release += s->hold.substr(0, stop_pos);
+            s->hold.clear();
+            ended = true;
+            break;
+        }
+        if (open_pos != std::string::npos) {
+            release += s->hold.substr(0, open_pos);
+            s->hold.erase(0, open_pos + strlen(kThoughtOpen));
+            s->in_thought = true;
+            continue;
+        }
+        const size_t keep = partial_marker_suffix_len(s->hold);
+        release += s->hold.substr(0, s->hold.size() - keep);
+        s->hold = s->hold.substr(s->hold.size() - keep);
+        break;
     }
-
-    const size_t keep = partial_marker_suffix_len(s->hold);
-    const std::string release = s->hold.substr(0, s->hold.size() - keep);
-    s->hold = s->hold.substr(s->hold.size() - keep);
+    if (ended) s->stop.store(true); // end the turn here; next call returns nullptr
     return utf8_to_jstring(env, release); // may legitimately be ""
 }
 

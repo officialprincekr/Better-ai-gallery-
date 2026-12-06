@@ -61,6 +61,12 @@ class MainActivity : AppCompatActivity() {
         /** Mode of the load that was in flight, for the post-kill report. */
         const val KEY_LOADING_MODE = "loading_mode"
 
+        // ggml-vulkan in the pinned llama.cpp v1.1.1 engine requires Vulkan
+        // 1.2. Check Android's packed VK_MAKE_VERSION value before asking the
+        // native backend anything GPU-specific; older drivers can abort the
+        // process during Vulkan initialisation instead of returning an error.
+        const val MIN_VULKAN_VERSION = (1 shl 22) or (2 shl 12)
+
         /**
          * Advisory memory estimate only. GGUF weights are memory-mapped, so
          * file size plus this overhead must never be used as a hard load gate.
@@ -68,9 +74,16 @@ class MainActivity : AppCompatActivity() {
         fun overheadFor(modelBytes: Long): Long = (modelBytes / 10) + (256L shl 20)
     }
 
+    private data class GpuCapability(
+        val available: Boolean,
+        val version: String,
+        val reason: String,
+    )
+
     private lateinit var b: ActivityMainBinding
     private val engine = LlamaEngine()
     private lateinit var store: ModelStore
+    private lateinit var gpuCapability: GpuCapability
     private val loadMutex = Mutex()
 
     private val prefs by lazy { getSharedPreferences(PREFS, Context.MODE_PRIVATE) }
@@ -112,6 +125,11 @@ class MainActivity : AppCompatActivity() {
             alert(getString(R.string.engine_error_title), "The inference library did not load:\n\n$it")
         }
 
+        // Capability detection is device-driven, not phone-model-driven. A GPU
+        // APK exposes acceleration on every phone whose advertised Vulkan API
+        // and llama.cpp backend both qualify, while older drivers get a safe
+        // CPU-only UI instead of a native crash.
+        gpuCapability = detectGpuCapability()
         setupAcceleratorSpinner()
         setupWebView()
 
@@ -165,10 +183,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Android's own record of why the previous process ended. This is the
-     * evidence that separates a low-memory kill (needs fewer GPU layers) from
-     * a native crash inside the GPU driver (needs GPU mode disabled on this
-     * device), which look identical from inside the app.
+     * Android's own record of why the previous main process ended. WebView and
+     * isolated helper exits are deliberately ignored; they otherwise produce
+     * misleading reports such as "isolated not needed" with zero memory.
      */
     private fun lastExitReason(): String {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
@@ -176,8 +193,9 @@ class MainActivity : AppCompatActivity() {
         }
         val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         val info = runCatching {
-            am.getHistoricalProcessExitReasons(packageName, 0, 1).firstOrNull()
-        }.getOrNull() ?: return "not recorded by Android"
+            am.getHistoricalProcessExitReasons(packageName, 0, 10)
+                .firstOrNull { it.processName == packageName }
+        }.getOrNull() ?: return "not recorded for LocalMind's main process"
 
         val reason = when (info.reason) {
             ApplicationExitInfo.REASON_LOW_MEMORY -> "LOW MEMORY (Android killed it to free RAM)"
@@ -222,7 +240,8 @@ class MainActivity : AppCompatActivity() {
         append("Build: ${if (BuildConfig.VULKAN_COMPILED) "GPU (Vulkan) + CPU" else "CPU only"}\n")
         append("Device: ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE}\n")
         append("RAM: ${fmt(totalRam())} total, ${fmt(freeRam())} free\n")
-        append("Vulkan: ${vulkanVersion()}\n\n")
+        append("Vulkan: ${gpuCapability.version}\n")
+        append("GPU availability: ${gpuCapability.reason}\n\n")
         append("Model: ${f.name} (${fmt(f.length())})\n")
         append("Mode when it died: ${mode ?: "unknown"}\n\n")
         append("Previous exit:\n$exit")
@@ -280,10 +299,48 @@ class MainActivity : AppCompatActivity() {
 
     // ------------------------------------------------------------- setup
 
+    /**
+     * Reads Android's device-wide Vulkan declaration without opening Vulkan.
+     * This matters because the pinned ggml-vulkan backend requires Vulkan 1.2
+     * and versions below that may abort natively instead of returning false.
+     */
+    private fun detectGpuCapability(): GpuCapability {
+        if (!engine.vulkanCompiled) {
+            return GpuCapability(false, "not compiled", "unavailable in this CPU-only APK")
+        }
+        if (LlamaEngine.loadError != null) {
+            return GpuCapability(false, "unknown", "unavailable because the inference library did not load")
+        }
+
+        val feature = packageManager.systemAvailableFeatures.firstOrNull {
+            it.name == PackageManager.FEATURE_VULKAN_HARDWARE_VERSION
+        }
+        if (feature == null || feature.version <= 0) {
+            return GpuCapability(false, "not declared", "unavailable because Android does not declare Vulkan support")
+        }
+
+        val version = formatVulkanVersion(feature.version)
+        if (feature.version < MIN_VULKAN_VERSION) {
+            return GpuCapability(
+                false,
+                version,
+                "unavailable: Vulkan 1.2 or newer is required; this device declares $version",
+            )
+        }
+
+        val backendReady = runCatching { engine.supportsGpu() }.getOrDefault(false)
+        return if (backendReady) {
+            GpuCapability(true, version, "available (Vulkan $version, llama.cpp GPU backend ready)")
+        } else {
+            GpuCapability(false, version, "unavailable: llama.cpp did not find a usable GPU backend")
+        }
+    }
+
     private fun setupAcceleratorSpinner() {
-        // A CPU-only APK cannot honour the GPU entries. Offering them would
-        // promise something the installed binary cannot do.
-        val labels = if (engine.vulkanCompiled)
+        // Only offer modes this installed APK and this phone can honour. This
+        // is a general capability gate: qualifying Vulkan 1.2+ phones get all
+        // three modes; older or CPU-only devices remain stable on CPU.
+        val labels = if (gpuCapability.available)
             listOf("CPU", "GPU", "CPU + GPU (balanced)")
         else
             listOf("CPU")
@@ -291,6 +348,10 @@ class MainActivity : AppCompatActivity() {
         b.spinnerBackend.adapter = ArrayAdapter(this, R.layout.item_spinner, labels)
             .also { it.setDropDownViewResource(R.layout.item_spinner) }
         b.spinnerBackend.isEnabled = labels.size > 1
+
+        if (engine.vulkanCompiled && !gpuCapability.available) {
+            b.tvStats.text = "GPU ${gpuCapability.reason}"
+        }
 
         b.spinnerBackend.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
@@ -356,6 +417,16 @@ class MainActivity : AppCompatActivity() {
         val path = modelPath ?: return
         val want = accelerator
         val f = File(path)
+
+        // Defence in depth for restored state or future callers: an unsupported
+        // device must never reach native GPU initialisation even if the UI was
+        // bypassed. CPU remains available for every readable GGUF.
+        if (want != Accelerator.CPU && !gpuCapability.available) {
+            accelerator = Accelerator.CPU
+            b.spinnerBackend.setSelection(0)
+            alert("GPU unavailable", gpuCapability.reason)
+            return
+        }
 
         // GGUF weights are memory-mapped and paged on demand. A file can be
         // larger than ActivityManager.availMem and still load successfully, as
@@ -492,9 +563,9 @@ class MainActivity : AppCompatActivity() {
         append("ABI: ${Build.SUPPORTED_ABIS.joinToString()}\n")
         append("Cores: ${Runtime.getRuntime().availableProcessors()}\n")
         append("RAM: ${fmt(totalRam())} total, ${fmt(freeRam())} free (${fmt(freeAtLoad)} at load)\n")
-        append("Vulkan: ${vulkanVersion()}\n")
-        append("Backends: ${engine.backendList}\n")
-        append("GPU offload supported: ${engine.supportsGpu()}\n\n")
+        append("Vulkan: ${gpuCapability.version}\n")
+        append("GPU availability: ${gpuCapability.reason}\n")
+        append("Backends: ${engine.backendList}\n\n")
         append("Model: ${f.name} (${fmt(f.length())})\n")
         append("Contents: ${engine.lastProbe.ifBlank { "not probed" }}\n")
         append("Requested: ${accelerator.label()}\n")
@@ -512,11 +583,16 @@ class MainActivity : AppCompatActivity() {
 
     private fun showDiagnostics() {
         if (diagnostics.isBlank()) {
+            val capability = if (engine.vulkanCompiled) {
+                "\n\nGPU: ${gpuCapability.reason}"
+            } else {
+                "\n\nGPU: unavailable in this CPU-only APK"
+            }
             // With no model loaded the card doubles as the renderer check, so
             // maths support can be confirmed before any download finishes.
             AlertDialog.Builder(this)
                 .setTitle(R.string.diagnostics_title)
-                .setMessage("No model is loaded yet.\n\nRun the maths renderer self test instead?")
+                .setMessage("No model is loaded yet.$capability\n\nRun the maths renderer self test instead?")
                 .setPositiveButton("Self test") { _, _ ->
                     b.webChat.evaluateJavascript("if(window.selfTest)selfTest();", null)
                 }
@@ -538,13 +614,11 @@ class MainActivity : AppCompatActivity() {
 
     // ------------------------------------------------------------- helpers
 
-    /** The device's Vulkan hardware version as Android declares it. */
-    private fun vulkanVersion(): String {
-        val feature = packageManager.systemAvailableFeatures.firstOrNull {
-            it.name == PackageManager.FEATURE_VULKAN_HARDWARE_VERSION
-        } ?: return "not declared"
-        val v = feature.version
-        return "${v shr 22}.${(v shr 12) and 0x3ff}"
+    private fun formatVulkanVersion(packed: Int): String {
+        val major = packed ushr 22
+        val minor = (packed ushr 12) and 0x3ff
+        val patch = packed and 0xfff
+        return "$major.$minor.$patch"
     }
 
     private fun memInfo(): ActivityManager.MemoryInfo {

@@ -46,10 +46,31 @@ import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
 
+    private companion object {
+        const val PREFS = "localmind"
+
+        /**
+         * Path of the model currently being handed to llama.cpp. Present at
+         * startup means the previous attempt never returned, which on Android
+         * means the process was killed rather than that the load failed.
+         */
+        const val KEY_LOADING = "loading_path"
+
+        /**
+         * Memory a load needs beyond the weights themselves: KV cache for the
+         * context, compute buffers and the allocator's own overhead. A tenth of
+         * the file plus a fixed floor matches what a 2048-token context costs
+         * for the 1B to 8B models this app targets.
+         */
+        fun overheadFor(modelBytes: Long): Long = (modelBytes / 10) + (256L shl 20)
+    }
+
     private lateinit var b: ActivityMainBinding
     private val engine = LlamaEngine()
     private lateinit var store: ModelStore
     private val loadMutex = Mutex()
+
+    private val prefs by lazy { getSharedPreferences(PREFS, Context.MODE_PRIVATE) }
 
     private var modelPath: String? = null
     private var accelerator = Accelerator.CPU
@@ -104,8 +125,57 @@ class MainActivity : AppCompatActivity() {
             if (hasFocus) b.root.postDelayed({ scrollChatToEnd() }, 250)
         }
 
-        store.lastModel()?.let { modelPath = it.absolutePath; reload() }
+        restoreLastModel()
     }
+
+    // ------------------------------------------------------------- startup
+
+    /**
+     * Reopens the model used last, unless that model is what closed the app.
+     *
+     * A load that exhausts memory does not return an error. Android's
+     * low-memory killer takes the process, so nothing here runs again until the
+     * next launch, where auto-loading the same file repeats the kill. The
+     * marker breaks that cycle: it is written before the native call and
+     * cleared once the call returns, so finding it means the previous attempt
+     * died rather than failed.
+     */
+    private fun restoreLastModel() {
+        val last = store.lastModel() ?: return
+        val died = prefs.getString(KEY_LOADING, null)
+        prefs.edit().remove(KEY_LOADING).apply()
+
+        modelPath = last.absolutePath
+
+        if (died == last.absolutePath) {
+            b.tvModel.text = getString(R.string.load_killed_short)
+            alert(getString(R.string.load_killed_title), killedAdvice(last))
+            return
+        }
+        reload()
+    }
+
+    /** Explains a process kill, which leaves no engine error to quote. */
+    private fun killedAdvice(f: File): String = buildString {
+        append("Loading ")
+        append(f.name)
+        append(" (")
+        append(fmt(f.length()))
+        append(") closed LocalMind last time.\n\n")
+        append("Android removes an app that asks for more memory than the phone ")
+        append("can give, without reporting an error first. This phone has ")
+        append(fmt(freeRam()))
+        append(" free right now.\n\n")
+        append("LocalMind has not re-opened that model, so the app stays usable. ")
+        append("Import a smaller one, around ")
+        append(fmt(budget()))
+        append(" or less: a 1B to 3B model in Q4_K_M fits comfortably.\n\n")
+        append("Tap Choose GGUF to pick a different file, or tap this card again ")
+        append("and select the same model to retry anyway.")
+    }
+
+    /** Largest model worth attempting on this device right now. */
+    private fun budget(): Long = ((freeRam() - (256L shl 20)) * 10 / 11).coerceAtLeast(0)
 
     // ------------------------------------------------------------- insets
 
@@ -233,6 +303,20 @@ class MainActivity : AppCompatActivity() {
         val want = accelerator
         val f = File(path)
 
+        // Checked before the native call, because exceeding memory does not
+        // produce a failure to report: the process is killed instead, and the
+        // advice in loadAdvice() never gets the chance to run.
+        val needed = f.length() + overheadFor(f.length())
+        val free = freeRam()
+        if (needed > free) {
+            b.tvModel.text = getString(R.string.load_too_big_short)
+            b.btnSend.isEnabled = false
+            b.btnImport.isEnabled = true
+            diagnostics = tooBigDiagnostics(f, needed, free)
+            alert(getString(R.string.load_too_big_title), tooBigAdvice(f, needed, free))
+            return
+        }
+
         b.tvModel.text = getString(R.string.loading_model, f.name, want.label())
         b.tvStats.text = ""
         b.btnSend.isEnabled = false
@@ -242,7 +326,12 @@ class MainActivity : AppCompatActivity() {
             engine.stop()
             genJob?.cancelAndJoin()
             loadMutex.withLock {
+                // Survives a process kill; cleared as soon as the call returns,
+                // however it returned.
+                prefs.edit().putString(KEY_LOADING, path).apply()
                 val r = withContext(Dispatchers.Default) { engine.load(path, want) }
+                prefs.edit().remove(KEY_LOADING).apply()
+
                 b.btnImport.isEnabled = true
                 b.btnSend.isEnabled = r.ok
                 diagnostics = buildDiagnostics(f, r)
@@ -313,6 +402,38 @@ class MainActivity : AppCompatActivity() {
         b.webChat.evaluateJavascript("updateLast(${JSONObject.quote(md)});", null)
 
     // ------------------------------------------------------------- diagnostics
+
+    private fun tooBigAdvice(f: File, needed: Long, free: Long): String = buildString {
+        append(f.name)
+        append(" is ")
+        append(fmt(f.length()))
+        append(". Running it needs about ")
+        append(fmt(needed))
+        append(" of memory once the context and working buffers are counted, ")
+        append("but this phone has ")
+        append(fmt(free))
+        append(" free.\n\n")
+        append("LocalMind stopped before asking llama.cpp to load it. Attempting ")
+        append("it anyway does not produce an error: Android closes the app ")
+        append("instead, which is what happened before.\n\n")
+        append("Models that fit this phone right now are around ")
+        append(fmt(budget()))
+        append(" or smaller:\n")
+        append("1. Llama-3.2-1B-Instruct Q4_K_M, about 0.8 GB\n")
+        append("2. Gemma-3-1B-it Q4_K_M, about 0.8 GB\n")
+        append("3. Qwen2.5-1.5B-Instruct Q4_K_M, about 1.0 GB\n\n")
+        append("Closing other apps first frees more memory and raises that limit.")
+    }
+
+    private fun tooBigDiagnostics(f: File, needed: Long, free: Long): String = buildString {
+        append("LocalMind ${BuildConfig.VERSION_NAME}\n")
+        append("Device: ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE}\n")
+        append("RAM: ${fmt(totalRam())} total, ${fmt(free)} free\n\n")
+        append("Model: ${f.name} (${fmt(f.length())})\n")
+        append("Estimated requirement: ${fmt(needed)}\n")
+        append("Not loaded: the estimate exceeds free memory, so the attempt was ")
+        append("refused rather than risking the process being killed.")
+    }
 
     /**
      * llama.cpp's own message leads. The suggestions that follow are filtered

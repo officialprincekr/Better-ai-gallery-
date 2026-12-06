@@ -11,6 +11,10 @@
     <string name="copying_model">Copying the model into app storage…</string>
     <string name="loading_model">Loading %1$s on %2$s…</string>
     <string name="load_failed_short">Did not load. Tap here for the full report.</string>
+    <string name="load_too_big_title">This model needs more memory than the phone has</string>
+    <string name="load_too_big_short">Too large for free memory. Tap here for details.</string>
+    <string name="load_killed_title">That model closed LocalMind last time</string>
+    <string name="load_killed_short">Not re-opened, it closed the app. Tap here.</string>
     <string name="import_failed">Import failed</string>
     <string name="import_first">Choose a model first</string>
     <string name="still_answering">Still answering. Tap Stop first.</string>

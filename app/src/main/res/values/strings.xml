@@ -26,4 +26,5 @@
     <string name="load_falling_back_cpu">GPU loading failed, so LocalMind switched to CPU.</string>
     <string name="engine_error_title">Inference engine unavailable</string>
     <string name="copied">Copied</string>
+    <string name="generating_waiting">Generating — first token may take a few seconds on slow devices…</string>
 </resources>

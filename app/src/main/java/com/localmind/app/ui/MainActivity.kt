@@ -57,10 +57,8 @@ class MainActivity : AppCompatActivity() {
         const val KEY_LOADING = "loading_path"
 
         /**
-         * Memory a load needs beyond the weights themselves: KV cache for the
-         * context, compute buffers and the allocator's own overhead. A tenth of
-         * the file plus a fixed floor matches what a 2048-token context costs
-         * for the 1B to 8B models this app targets.
+         * Advisory memory estimate only. GGUF weights are memory-mapped, so
+         * file size plus this overhead must never be used as a hard load gate.
          */
         fun overheadFor(modelBytes: Long): Long = (modelBytes / 10) + (256L shl 20)
     }
@@ -167,14 +165,10 @@ class MainActivity : AppCompatActivity() {
         append(fmt(freeRam()))
         append(" free right now.\n\n")
         append("LocalMind has not re-opened that model, so the app stays usable. ")
-        append("Import a smaller one, around ")
-        append(fmt(budget()))
-        append(" or less: a 1B to 3B model in Q4_K_M fits comfortably.\n\n")
-        append("Tap Choose GGUF to pick a different file, or tap this card again ")
-        append("and select the same model to retry anyway.")
+        append("You can select it again to retry, or import a smaller model if it keeps closing the app.")
     }
 
-    /** Largest model worth attempting on this device right now. */
+    /** Conservative advisory estimate, not a load limit. */
     private fun budget(): Long = ((freeRam() - (256L shl 20)) * 10 / 11).coerceAtLeast(0)
 
     // ------------------------------------------------------------- insets
@@ -303,20 +297,11 @@ class MainActivity : AppCompatActivity() {
         val want = accelerator
         val f = File(path)
 
-        // Checked before the native call, because exceeding memory does not
-        // produce a failure to report: the process is killed instead, and the
-        // advice in loadAdvice() never gets the chance to run.
-        val needed = f.length() + overheadFor(f.length())
-        val free = freeRam()
-        if (needed > free) {
-            b.tvModel.text = getString(R.string.load_too_big_short)
-            b.btnSend.isEnabled = false
-            b.btnImport.isEnabled = true
-            diagnostics = tooBigDiagnostics(f, needed, free)
-            alert(getString(R.string.load_too_big_title), tooBigAdvice(f, needed, free))
-            return
-        }
-
+        // GGUF weights are memory-mapped and paged on demand. A file can be
+        // larger than ActivityManager.availMem and still load successfully, as
+        // these Gemma 4 test models already proved on this device. Keep memory
+        // numbers for diagnostics, but let llama.cpp and its smaller-context /
+        // direct-read fallbacks make the real decision.
         b.tvModel.text = getString(R.string.loading_model, f.name, want.label())
         b.tvStats.text = ""
         b.btnSend.isEnabled = false
@@ -338,9 +323,9 @@ class MainActivity : AppCompatActivity() {
                 b.tvModel.text = when {
                     !r.ok -> getString(R.string.load_failed_short)
                     r.gpuLayers > 0 ->
-                        "${f.name}  \u00b7  ${r.gpuLayers} layers on GPU  \u00b7  ctx ${r.contextSize}"
+                        "${f.name}  ·  ${r.gpuLayers} layers on GPU  ·  ctx ${r.contextSize}"
                     else ->
-                        "${f.name}  \u00b7  CPU, ${engine.activeThreads} threads  \u00b7  ctx ${r.contextSize}"
+                        "${f.name}  ·  CPU, ${engine.activeThreads} threads  ·  ctx ${r.contextSize}"
                 }
                 if (!r.ok) alert(getString(R.string.load_failed_title), loadAdvice(f, r))
                 else if (r.fellBackToCpu) toast(getString(R.string.load_falling_back_cpu))
@@ -391,7 +376,7 @@ class MainActivity : AppCompatActivity() {
     private fun updateStats(tokens: Int, startedMs: Long) {
         val secs = (SystemClock.elapsedRealtime() - startedMs) / 1000.0
         val tps = if (secs > 0) tokens / secs else 0.0
-        b.tvStats.text = String.format(Locale.US, "%d tokens  \u00b7  %.1f per second", tokens, tps)
+        b.tvStats.text = String.format(Locale.US, "%d tokens  ·  %.1f per second", tokens, tps)
     }
 
     private fun addMessage(role: String, md: String) =
@@ -407,22 +392,13 @@ class MainActivity : AppCompatActivity() {
         append(f.name)
         append(" is ")
         append(fmt(f.length()))
-        append(". Running it needs about ")
+        append(". A conservative estimate is ")
         append(fmt(needed))
-        append(" of memory once the context and working buffers are counted, ")
-        append("but this phone has ")
+        append(", while Android reports ")
         append(fmt(free))
-        append(" free.\n\n")
-        append("LocalMind stopped before asking llama.cpp to load it. Attempting ")
-        append("it anyway does not produce an error: Android closes the app ")
-        append("instead, which is what happened before.\n\n")
-        append("Models that fit this phone right now are around ")
-        append(fmt(budget()))
-        append(" or smaller:\n")
-        append("1. Llama-3.2-1B-Instruct Q4_K_M, about 0.8 GB\n")
-        append("2. Gemma-3-1B-it Q4_K_M, about 0.8 GB\n")
-        append("3. Qwen2.5-1.5B-Instruct Q4_K_M, about 1.0 GB\n\n")
-        append("Closing other apps first frees more memory and raises that limit.")
+        append(" available.\n\n")
+        append("This is advisory only because mapped GGUF weights are paged on demand. ")
+        append("LocalMind will still let llama.cpp attempt the load and fall back to a smaller context.")
     }
 
     private fun tooBigDiagnostics(f: File, needed: Long, free: Long): String = buildString {
@@ -430,9 +406,8 @@ class MainActivity : AppCompatActivity() {
         append("Device: ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE}\n")
         append("RAM: ${fmt(totalRam())} total, ${fmt(free)} free\n\n")
         append("Model: ${f.name} (${fmt(f.length())})\n")
-        append("Estimated requirement: ${fmt(needed)}\n")
-        append("Not loaded: the estimate exceeds free memory, so the attempt was ")
-        append("refused rather than risking the process being killed.")
+        append("Conservative estimate: ${fmt(needed)}\n")
+        append("Advisory only: mapped GGUF weights may still load successfully.")
     }
 
     /**
@@ -446,8 +421,8 @@ class MainActivity : AppCompatActivity() {
         val tips = mutableListOf<String>()
         val free = freeRam()
         if (f.length() > free) {
-            tips += "This model is ${fmt(f.length())} but only ${fmt(free)} of memory is free. " +
-                "A model must fit in memory, so try a 1B to 3B model in Q4_K_M."
+            tips += "Android currently reports ${fmt(free)} free for this ${fmt(f.length())} model. " +
+                "Close other apps or retry with a smaller context/model if loading keeps failing."
         }
         if (engine.lastProbe.contains("unreadable")) {
             tips += "The file header could not be read, which usually means the copy is incomplete " +
@@ -541,7 +516,7 @@ class MainActivity : AppCompatActivity() {
         AlertDialog.Builder(this).setTitle(title).setMessage(msg)
             .setPositiveButton(android.R.string.ok, null).show()
 
-    private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
+    private fun toast(s: String) = Toast.makeText(this, Toast.LENGTH_SHORT).show()
 
     override fun onDestroy() {
         engine.stop()

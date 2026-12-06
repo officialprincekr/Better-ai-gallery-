@@ -14,6 +14,9 @@ concurrency:
 env:
   LLAMA_TAG: v1.1.1
   NDK_VERSION: 27.2.12479018
+  # Vulkan-Headers and SPIRV-Headers from the same SDK release, so their
+  # definitions agree. v1.3.275 predates structs the v1.1.1 backend uses.
+  VK_SDK_TAG: vulkan-sdk-1.4.335.0
 
 jobs:
   cpu:
@@ -127,10 +130,23 @@ jobs:
       - name: Bundle offline chat assets
         run: bash scripts/fetch_web_assets.sh
 
-      - name: Vulkan headers
+      - name: Vulkan and SPIR-V headers
         run: |
-          git clone --depth 1 --branch v1.3.275 https://github.com/KhronosGroup/Vulkan-Headers /tmp/vkh
+          set -eu
           test -x "$GLSLC"
+          "$GLSLC" --version | head -2
+          git clone --depth 1 --branch "$VK_SDK_TAG" https://github.com/KhronosGroup/Vulkan-Headers /tmp/vkh
+          # ggml-vulkan v1.1.1: find_package(SPIRV-Headers CONFIG REQUIRED).
+          # Header-only; install it so a SPIRV-HeadersConfig.cmake exists.
+          git clone --depth 1 --branch "$VK_SDK_TAG" https://github.com/KhronosGroup/SPIRV-Headers /tmp/spirv-src
+          cmake -S /tmp/spirv-src -B /tmp/spirv-build \
+                -DCMAKE_INSTALL_PREFIX=/tmp/spirv-install \
+                -DSPIRV_HEADERS_ENABLE_TESTS=OFF -DSPIRV_HEADERS_ENABLE_INSTALL=ON
+          cmake --install /tmp/spirv-build
+          CFG="$(dirname "$(find /tmp/spirv-install -name SPIRV-HeadersConfig.cmake | head -1)")"
+          test -f "$CFG/SPIRV-HeadersConfig.cmake"
+          echo "SPIRV_DIR=$CFG" >> "$GITHUB_ENV"
+          echo "SPIRV-Headers config: $CFG"
 
       - uses: gradle/actions/setup-gradle@v4
         with:
@@ -140,7 +156,8 @@ jobs:
         run: |
           set -o pipefail
           gradle :app:assembleDebug --no-daemon --stacktrace -PenableVulkan=true \
-            -PvulkanGlslc="$GLSLC" -PvulkanIncludeDir=/tmp/vkh/include 2>&1 | tee /tmp/build.log
+            -PvulkanGlslc="$GLSLC" -PvulkanIncludeDir=/tmp/vkh/include \
+            -PvulkanSpirvDir="$SPIRV_DIR" 2>&1 | tee /tmp/build.log
 
       - name: Expose exact build failure
         if: failure()

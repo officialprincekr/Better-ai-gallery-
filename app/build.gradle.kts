@@ -6,6 +6,10 @@ plugins {
 val enableVulkan = (project.findProperty("enableVulkan")?.toString() ?: "false").toBoolean()
 val vulkanGlslc = project.findProperty("vulkanGlslc")?.toString()?.takeIf { it.isNotBlank() }
 val vulkanIncludeDir = project.findProperty("vulkanIncludeDir")?.toString()?.takeIf { it.isNotBlank() }
+// Directory holding SPIRV-HeadersConfig.cmake. ggml-vulkan (llama.cpp v1.1.1)
+// calls find_package(SPIRV-Headers CONFIG REQUIRED); without this it fails at
+// configure time before a single file compiles.
+val vulkanSpirvDir = project.findProperty("vulkanSpirvDir")?.toString()?.takeIf { it.isNotBlank() }
 val abisProp = project.findProperty("abis")?.toString()?.takeIf { it.isNotBlank() }
     ?: if (enableVulkan) "arm64-v8a" else "arm64-v8a,x86_64"
 val abiList = abisProp.split(",").map { it.trim() }.filter { it.isNotEmpty() }
@@ -49,6 +53,8 @@ android {
                     args += "-DVulkan_GLSLC_EXECUTABLE=$vulkanGlslc"
                 if (enableVulkan && vulkanIncludeDir != null)
                     args += "-DVulkan_INCLUDE_DIR=$vulkanIncludeDir"
+                if (enableVulkan && vulkanSpirvDir != null)
+                    args += "-DSPIRV-Headers_DIR=$vulkanSpirvDir"
                 arguments += args
                 cppFlags += listOf("-std=c++17", "-fexceptions", "-frtti")
             }

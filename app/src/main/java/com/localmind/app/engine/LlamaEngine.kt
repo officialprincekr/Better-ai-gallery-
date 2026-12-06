@@ -44,15 +44,42 @@ class LlamaEngine {
             }
         }
 
-        /** llama.cpp's own guidance: leave headroom, never use every core. */
-        fun recommendedThreads(): Int =
-            (Runtime.getRuntime().availableProcessors() - 2).coerceIn(2, 4)
+        /**
+         * Threads for decoding, derived from the device itself.
+         *
+         * llama.cpp's own guidance is to leave headroom rather than claim every
+         * core: the UI thread, the WebView renderer and the system still need
+         * one. A fixed ceiling, however, punishes capable phones. A typical
+         * 8-core mobile SoC pairs 4 performance cores with 4 efficiency cores,
+         * and decoding is memory-bandwidth bound, so threads beyond the
+         * performance cluster add scheduling cost without adding speed. Half
+         * the reported cores tracks that split on 4, 6, 8 and 12-core parts
+         * alike without naming a single chip, and two threads remain the floor
+         * so a low-end device still works.
+         */
+        fun recommendedThreads(): Int {
+            val cores = Runtime.getRuntime().availableProcessors()
+            val half = cores / 2
+            val leaveHeadroom = cores - 2
+            return minOf(half, leaveHeadroom).coerceIn(2, 8)
+        }
 
+        /**
+         * Chat-template control tokens that must never survive into stored
+         * history. If one does, it is sent back to the model on the next turn
+         * as ordinary text, the transcript stops being valid for that template,
+         * and replies degrade into fragments. The JNI cutter keeps the same
+         * list; both cover ChatML, Gemma 1-3, Gemma 4, Llama 3 and Phi.
+         */
         private val TEMPLATE_MARKERS = listOf(
             "<|im_end|>", "<|im_start|>", "<end_of_turn>", "<start_of_turn>",
             "<|eot_id|>", "<|start_header_id|>", "<|end_header_id|>",
             "<|endoftext|>", "<|end|>", "</s>", "<s>",
             "<|user|>", "<|assistant|>", "<|system|>",
+            // Gemma 4 control tokens.
+            "<|turn>", "<turn|>", "<|think|>", "<|channel>", "<channel|>",
+            "<|tool|>", "<tool|>", "<|tool_call>", "<tool_call|>",
+            "<|tool_response>", "<tool_response|>",
         )
 
         fun stripTemplateMarkers(text: String): String {

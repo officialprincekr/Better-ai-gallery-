@@ -6,14 +6,15 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
-import android.view.Menu
-import android.view.MenuItem
+import android.text.Editable
+import android.text.TextWatcher
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.webkit.JavascriptInterface
@@ -21,14 +22,20 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
+import android.widget.LinearLayout
+import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import androidx.core.view.GravityCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.updatePadding
+import androidx.drawerlayout.widget.DrawerLayout
 import androidx.lifecycle.lifecycleScope
 import com.localmind.app.BuildConfig
 import com.localmind.app.R
@@ -53,6 +60,8 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
+import java.text.DateFormat
+import java.util.Date
 import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
@@ -137,6 +146,7 @@ class MainActivity : AppCompatActivity() {
         b = ActivityMainBinding.inflate(layoutInflater)
         setContentView(b.root)
         setSupportActionBar(b.toolbar)
+        b.toolbar.title = getString(R.string.app_name)
         applyInsets()
         installKeyboardFallback()
 
@@ -157,12 +167,16 @@ class MainActivity : AppCompatActivity() {
         gpuCapability = detectGpuCapability()
         setupAcceleratorSpinner()
         setupWebView()
+        setupDrawer()
         setGeneratingUi(false)
+        updateIncognitoUi()
 
         b.modelCard.setOnClickListener { showDiagnostics() }
-        b.btnImport.setOnClickListener { picker.launch(arrayOf("*/*")) }
+        b.btnImport.setOnClickListener { closeDrawer(); picker.launch(arrayOf("*/*")) }
         b.btnSend.setOnClickListener { onSend() }
         b.btnStop.setOnClickListener { engine.stop() }
+        b.btnScrollBottom.visibility = View.GONE
+        b.btnScrollBottom.setOnClickListener { scrollChatToEnd() }
         b.etInput.setOnEditorActionListener { _, actionId, _ ->
             if (actionId == EditorInfo.IME_ACTION_SEND) { onSend(); true } else false
         }
@@ -175,25 +189,155 @@ class MainActivity : AppCompatActivity() {
         restoreLastModel()
     }
 
-    // ------------------------------------------------------------- menu
+    // ------------------------------------------------------------- shell
 
-    override fun onCreateOptionsMenu(menu: Menu): Boolean {
-        menuInflater.inflate(R.menu.main_menu, menu)
-        return true
+    /**
+     * Connects every control the chat shell owns.
+     *
+     * The overflow menu is gone on purpose: the drawer is now the single place
+     * that holds new chat, history, search, model import, the accelerator
+     * selector, settings and the workspace chips, so the chat screen itself
+     * stays empty apart from the conversation and the composer.
+     */
+    private fun setupDrawer() {
+        b.toolbar.setNavigationOnClickListener { openDrawer() }
+        b.toolbar.navigationContentDescription = getString(R.string.drawer_open)
+
+        b.btnIncognito.setOnClickListener { toggleIncognito(!incognito.enabled) }
+        b.btnNewChat.setOnClickListener { closeDrawer(); startNewChat() }
+        b.btnSettings.setOnClickListener { closeDrawer(); showSettings() }
+
+        b.etHistorySearch.addTextChangedListener(object : TextWatcher {
+            override fun afterTextChanged(s: Editable?) = refreshHistory(s?.toString().orEmpty())
+            override fun beforeTextChanged(s: CharSequence?, a: Int, c: Int, d: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, a: Int, c: Int, d: Int) = Unit
+        })
+
+        // Chats saved during this session must appear without reopening the app.
+        b.drawerLayout.addDrawerListener(object : DrawerLayout.SimpleDrawerListener() {
+            override fun onDrawerOpened(drawerView: View) = refreshHistory()
+        })
+
+        setupWorkspaceChips()
+        refreshHistory()
+
+        // Back closes the drawer first; a second Back leaves the app as usual.
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (b.drawerLayout.isDrawerOpen(GravityCompat.START)) {
+                    b.drawerLayout.closeDrawer(GravityCompat.START)
+                } else {
+                    isEnabled = false
+                    onBackPressedDispatcher.onBackPressed()
+                }
+            }
+        })
     }
 
-    override fun onPrepareOptionsMenu(menu: Menu): Boolean {
-        menu.findItem(R.id.action_incognito)?.isChecked = incognito.enabled
-        return super.onPrepareOptionsMenu(menu)
+    private fun openDrawer() {
+        refreshHistory()
+        b.drawerLayout.openDrawer(GravityCompat.START)
     }
 
-    override fun onOptionsItemSelected(item: MenuItem): Boolean = when (item.itemId) {
-        R.id.action_new_chat -> { startNewChat(); true }
-        R.id.action_history -> { showHistory(); true }
-        R.id.action_settings -> { showSettings(); true }
-        R.id.action_incognito -> { toggleIncognito(!item.isChecked); true }
-        R.id.action_sections -> { showSections(); true }
-        else -> super.onOptionsItemSelected(item)
+    private fun closeDrawer() {
+        if (b.drawerLayout.isDrawerOpen(GravityCompat.START)) {
+            b.drawerLayout.closeDrawer(GravityCompat.START)
+        }
+    }
+
+    /**
+     * Rebuilds the drawer's chat list from the repository.
+     *
+     * The list is always derived from ChatRepository.search, so the search box
+     * and the list can never drift apart. Incognito turns were filtered out
+     * before they were saved, so nothing private can surface here.
+     */
+    private fun refreshHistory(query: String = b.etHistorySearch.text?.toString().orEmpty()) {
+        b.historyList.removeAllViews()
+        val sessions = chats.search(query)
+        if (sessions.isEmpty()) {
+            b.historyList.addView(TextView(this).apply {
+                text = if (query.isBlank()) {
+                    getString(R.string.no_saved_chats)
+                } else {
+                    "No chats match \"$query\""
+                }
+                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.on_surface_variant))
+                textSize = 13f
+                setPadding(0, dp(14), 0, dp(14))
+            })
+            return
+        }
+        val stamp = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT)
+        sessions.forEach { session -> b.historyList.addView(historyRow(session, stamp)) }
+    }
+
+    private fun historyRow(session: ChatSession, stamp: DateFormat): View {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            isClickable = true
+            setPadding(dp(4), dp(10), dp(4), dp(10))
+            setOnClickListener {
+                closeDrawer()
+                openChat(session)
+            }
+            setOnLongClickListener {
+                confirmDeleteChat(session)
+                true
+            }
+        }
+        row.addView(TextView(this).apply {
+            text = session.title
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.on_surface))
+            textSize = 15f
+            maxLines = 1
+        })
+        row.addView(TextView(this).apply {
+            text = "${session.messages.size} messages  ·  ${stamp.format(Date(session.updatedAt))}"
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.on_surface_variant))
+            textSize = 12f
+        })
+        return row
+    }
+
+    private fun confirmDeleteChat(session: ChatSession) {
+        AlertDialog.Builder(this)
+            .setTitle("Delete this chat?")
+            .setMessage("\"${session.title}\" will be removed from this device.")
+            .setPositiveButton("Delete") { _, _ ->
+                chats.delete(session.id)
+                // Deleting the open chat must not leave the screen writing back
+                // into a record that no longer exists.
+                if (currentChatId == session.id) currentChatId = null
+                refreshHistory()
+            }
+            .setNegativeButton("Keep", null)
+            .show()
+    }
+
+    /**
+     * Workspace chips switch the section without ever pretending a text model
+     * can produce media. An unavailable chip explains what engine is missing
+     * and the selection snaps back to Chat.
+     */
+    private fun setupWorkspaceChips() {
+        b.workspaceGroup.setOnCheckedStateChangeListener { group, checkedIds ->
+            val id = checkedIds.firstOrNull() ?: return@setOnCheckedStateChangeListener
+            val picked = when (id) {
+                R.id.chipImage -> Workspace.IMAGE
+                R.id.chipVideo -> Workspace.VIDEO
+                R.id.chipAudio -> Workspace.AUDIO
+                else -> Workspace.CHAT
+            }
+            if (picked == workspace) return@setOnCheckedStateChangeListener
+            if (picked.available) {
+                workspace = picked
+                toast("${picked.title} workspace")
+            } else {
+                alert(picked.title, picked.note)
+                group.check(R.id.chipChat)
+            }
+        }
     }
 
     /**
@@ -214,31 +358,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun showHistory() {
-        HistorySheet.show(this, chats) { session -> openChat(session) }
-    }
-
-    private fun showSections() {
-        val entries = Workspace.entries
-        val labels = entries.map { if (it.available) it.title else "${it.title} (not yet)" }
-        AlertDialog.Builder(this)
-            .setTitle(R.string.sections_title)
-            .setSingleChoiceItems(labels.toTypedArray(), entries.indexOf(workspace)) { dialog, which ->
-                val picked = entries[which]
-                dialog.dismiss()
-                if (picked.available) {
-                    workspace = picked
-                    toast("${picked.title} section")
-                } else {
-                    // Honest refusal: a text GGUF cannot produce media, so the
-                    // section says what it needs instead of failing silently.
-                    alert(picked.title, picked.note)
-                }
-            }
-            .setNegativeButton(R.string.diagnostics_close, null)
-            .show()
-    }
-
     /**
      * Incognito can be switched at any point in a conversation.
      *
@@ -248,10 +367,18 @@ class MainActivity : AppCompatActivity() {
      */
     private fun toggleIncognito(enable: Boolean) {
         incognito.setEnabled(enable)
-        invalidateOptionsMenu()
-        b.toolbar.subtitle =
-            if (enable) getString(R.string.incognito_subtitle) else getString(R.string.app_subtitle)
+        updateIncognitoUi()
         toast(getString(if (enable) R.string.incognito_on else R.string.incognito_off))
+    }
+
+    /** Keeps the top-bar icon and the subtitle telling the same story. */
+    private fun updateIncognitoUi() {
+        val on = incognito.enabled
+        b.btnIncognito.isChecked = on
+        b.btnIncognito.iconTint = ColorStateList.valueOf(
+            ContextCompat.getColor(this, if (on) R.color.brand else R.color.on_surface_variant)
+        )
+        b.toolbar.subtitle = if (on) getString(R.string.incognito_subtitle) else null
     }
 
     private fun startNewChat() {
@@ -259,11 +386,11 @@ class MainActivity : AppCompatActivity() {
         saveChat()
         history.clear()
         incognito.reset()
-        invalidateOptionsMenu()
-        b.toolbar.subtitle = getString(R.string.app_subtitle)
+        updateIncognitoUi()
         currentChatId = null
         currentChatTitle = "New chat"
         resetTranscript(emptyList())
+        refreshHistory()
     }
 
     private fun openChat(session: ChatSession) {
@@ -272,11 +399,11 @@ class MainActivity : AppCompatActivity() {
         history.clear()
         session.messages.forEach { history.add(Turn(it.role, it.content)) }
         incognito.reset()
-        invalidateOptionsMenu()
-        b.toolbar.subtitle = getString(R.string.app_subtitle)
+        updateIncognitoUi()
         currentChatId = session.id
         currentChatTitle = session.title
         resetTranscript(history.toList())
+        refreshHistory()
     }
 
     /**
@@ -394,7 +521,7 @@ class MainActivity : AppCompatActivity() {
         append(fmt(freeRam()))
         append(" free right now.\n\n")
         append("LocalMind has not re-opened that model, so the app stays usable. ")
-        append("Tap the model card and press Copy to send this report.")
+        append("Tap the model chip and press Copy to send this report.")
     }
 
     private fun killedDiagnostics(f: File, mode: String?, exit: String): String = buildString {
@@ -541,6 +668,7 @@ class MainActivity : AppCompatActivity() {
                 val picked = Accelerator.entries[pos]
                 if (picked == accelerator) return
                 accelerator = picked
+                closeDrawer()
                 if (modelPath != null) reload()
             }
             override fun onNothingSelected(p: AdapterView<*>?) = Unit
@@ -558,6 +686,7 @@ class MainActivity : AppCompatActivity() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 rendererReady = true
                 replayTranscript()
+                installScrollReporter()
             }
         }
         b.webChat.addJavascriptInterface(object {
@@ -567,8 +696,32 @@ class MainActivity : AppCompatActivity() {
                 cm.setPrimaryClip(ClipData.newPlainText("localmind", text))
                 runOnUiThread { toast(getString(R.string.copied)) }
             }
+
+            /** Called by the renderer so the jump button only shows when useful. */
+            @JavascriptInterface
+            fun onScroll(atBottom: Boolean) {
+                runOnUiThread {
+                    b.btnScrollBottom.visibility = if (atBottom) View.GONE else View.VISIBLE
+                }
+            }
         }, "Android")
         b.webChat.loadUrl("file:///android_asset/chat.html")
+    }
+
+    /**
+     * Teaches the already-shipped renderer to report its scroll position.
+     *
+     * Injecting this from Kotlin keeps chat.html, and therefore the maths and
+     * copy behaviour, completely untouched by this change.
+     */
+    private fun installScrollReporter() {
+        b.webChat.evaluateJavascript(
+            "(function(){if(window.__lmScroll)return;window.__lmScroll=1;" +
+                "function r(){if(window.Android&&window.Android.onScroll&&window.atBottom)" +
+                "window.Android.onScroll(atBottom());}" +
+                "window.addEventListener('scroll',r,{passive:true});r();})();",
+            null,
+        )
     }
 
     // ------------------------------------------------------------- model I/O
@@ -851,7 +1004,7 @@ class MainActivity : AppCompatActivity() {
             } else {
                 "\n\nGPU: unavailable in this CPU-only APK"
             }
-            // With no model loaded the card doubles as the renderer check, so
+            // With no model loaded the chip doubles as the renderer check, so
             // maths support can be confirmed before any download finishes.
             AlertDialog.Builder(this)
                 .setTitle(R.string.diagnostics_title)
@@ -876,6 +1029,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ------------------------------------------------------------- helpers
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
     private fun formatVulkanVersion(packed: Int): String {
         val major = packed ushr 22

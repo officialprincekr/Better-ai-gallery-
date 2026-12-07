@@ -147,6 +147,21 @@ static void set_err(const std::string &s) {
     LOGe("%s", g_err.c_str());
 }
 
+// --- Sampling defaults ----------------------------------------------------
+// A chat assistant is judged on being right, not on being surprising. The
+// engine's own example default of 0.7 is a creative setting: on a 2B-class
+// model it is a direct cause of wrong arithmetic and invented facts, because
+// the second or third most likely token is chosen often enough to derail a
+// short factual answer. These values keep the distribution tight while leaving
+// enough freedom that longer answers do not loop. Every one of them can be
+// changed from the UI through nativeSetSampling.
+static constexpr float kDefaultTemp          = 0.30f;
+static constexpr int   kDefaultTopK          = 40;
+static constexpr float kDefaultTopP          = 0.90f;
+static constexpr float kDefaultMinP          = 0.05f;
+static constexpr float kDefaultRepeatPenalty = 1.05f;
+static constexpr int   kDefaultRepeatLastN   = 64;
+
 struct Session {
     llama_model       *model = nullptr;
     llama_context     *ctx   = nullptr;
@@ -172,7 +187,51 @@ struct Session {
     // this session (reported by jni_model_info for the diagnostics sheet).
     std::string device_label;
     bool offload_disabled = false;
+
+    // Exact token sequence currently held in this context's memory, prompt and
+    // generated reply alike. The next turn compares its own tokens against
+    // this record and re-decodes only the part that differs, which is what
+    // turns a growing chat from "re-read everything" into "read the new
+    // question". Cleared whenever the record can no longer be trusted.
+    std::vector<llama_token> cached;
+    int reused = 0;
+
+    // Live sampling parameters, so the UI can change them without a reload.
+    float temp           = kDefaultTemp;
+    int   top_k          = kDefaultTopK;
+    float top_p          = kDefaultTopP;
+    float min_p          = kDefaultMinP;
+    float repeat_penalty = kDefaultRepeatPenalty;
+    int   repeat_last_n  = kDefaultRepeatLastN;
 };
+
+// Builds the sampler chain in the order llama.cpp's own tools use: penalties
+// first (they only make sense on the full distribution), then the truncation
+// filters from coarse to fine, then temperature, then the choice itself.
+// temp <= 0 means greedy, where no distribution step is wanted at all.
+static llama_sampler *build_sampler(const Session *s) {
+    llama_sampler *chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
+    if (s->repeat_penalty > 1.0f && s->repeat_last_n > 0) {
+        llama_sampler_chain_add(chain, llama_sampler_init_penalties(
+            llama_vocab_n_tokens(s->vocab), s->repeat_last_n, s->repeat_penalty, 0.0f, 0.0f));
+    }
+    if (s->temp <= 0.0f) {
+        llama_sampler_chain_add(chain, llama_sampler_init_greedy());
+        return chain;
+    }
+    if (s->top_k > 0) {
+        llama_sampler_chain_add(chain, llama_sampler_init_top_k(s->top_k));
+    }
+    if (s->top_p > 0.0f && s->top_p < 1.0f) {
+        llama_sampler_chain_add(chain, llama_sampler_init_top_p(s->top_p, 1));
+    }
+    if (s->min_p > 0.0f) {
+        llama_sampler_chain_add(chain, llama_sampler_init_min_p(s->min_p, 1));
+    }
+    llama_sampler_chain_add(chain, llama_sampler_init_temp(s->temp));
+    llama_sampler_chain_add(chain, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+    return chain;
+}
 
 static void log_cb(ggml_log_level level, const char *text, void *) {
     if (!text) return;
@@ -349,23 +408,18 @@ static jlong jni_load(JNIEnv *env, jobject, jstring jpath,
         set_err("Not enough memory for a " + std::to_string(n_ctx) + "-token context.");
         return 0;
     }
-    llama_sampler *smpl = llama_sampler_chain_init(llama_sampler_chain_default_params());
-    llama_sampler_chain_add(smpl, llama_sampler_init_top_k(40));
-    llama_sampler_chain_add(smpl, llama_sampler_init_top_p(0.95f, 1));
-    llama_sampler_chain_add(smpl, llama_sampler_init_temp(0.7f));
-    llama_sampler_chain_add(smpl, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
     auto *s = new Session();
     s->model = model;
     s->ctx = ctx;
-    s->smpl = smpl;
     s->vocab = llama_model_get_vocab(model);
+    s->smpl = build_sampler(s);
     s->n_ctx = (int) llama_n_ctx(ctx);
     s->n_batch = n_batch;
     s->batch = llama_batch_ext_init(ctx);
     s->device_label = device_label;
     s->offload_disabled = offload_disabled;
     if (!s->batch) {
-        llama_sampler_free(smpl);
+        llama_sampler_free(s->smpl);
         llama_free(ctx);
         llama_model_free(model);
         delete s;
@@ -383,6 +437,35 @@ static void jni_free(JNIEnv *, jobject, jlong h) {
     if (s->ctx) llama_free(s->ctx);
     if (s->model) llama_model_free(s->model);
     delete s;
+}
+
+// Replaces the sampler chain in place. Called after a load and whenever the
+// user changes a value, so a preset switch never costs a model reload.
+static void jni_set_sampling(JNIEnv *, jobject, jlong h,
+                             jfloat temp, jint top_k, jfloat top_p, jfloat min_p,
+                             jfloat repeat_penalty, jint repeat_last_n) {
+    auto *s = reinterpret_cast<Session *>(h);
+    if (!s) return;
+    s->temp           = temp;
+    s->top_k          = top_k;
+    s->top_p          = top_p;
+    s->min_p          = min_p;
+    s->repeat_penalty = repeat_penalty;
+    s->repeat_last_n  = repeat_last_n;
+    llama_sampler *fresh = build_sampler(s);
+    if (!fresh) return;
+    llama_sampler *old = s->smpl;
+    s->smpl = fresh;
+    if (old) llama_sampler_free(old);
+    LOGi("sampling temp=%.2f top_k=%d top_p=%.2f min_p=%.2f repeat=%.2f last_n=%d",
+         (double) temp, (int) top_k, (double) top_p, (double) min_p,
+         (double) repeat_penalty, (int) repeat_last_n);
+}
+
+/** Tokens of the last prompt that were already in memory and not re-read. */
+static jint jni_reused_tokens(JNIEnv *, jobject, jlong h) {
+    auto *s = reinterpret_cast<Session *>(h);
+    return s ? (jint) s->reused : 0;
 }
 
 static jstring jni_model_info(JNIEnv *env, jobject, jlong h) {
@@ -458,6 +541,7 @@ static jint jni_start(JNIEnv *env, jobject, jlong h, jstring jprompt, jint n_pre
     s->hold.clear();
     s->in_thought = false;
     s->n_done = 0;
+    s->reused = 0;
     s->n_predict = n_predict > 0 ? n_predict : 1024;
     const std::string prompt = jstring_to_utf8(env, jprompt);
 
@@ -490,21 +574,54 @@ static jint jni_start(JNIEnv *env, jobject, jlong h, jstring jprompt, jint n_pre
     n_tok = (int) toks.size();
 
     const int room = s->n_ctx - 64;
+    bool truncated = false;
     if (n_tok > room) {
         toks.erase(toks.begin(), toks.begin() + (n_tok - room));
         n_tok = room;
+        truncated = true;
         LOGw("prompt truncated to %d tokens", n_tok);
     }
-    llama_memory_clear(llama_get_memory(s->ctx), true);
+
+    // Reuse whatever of this prompt is already decoded in the context.
+    //
+    // A chat prompt is the whole transcript re-templated, so turn N+1 begins
+    // with almost exactly the tokens of turn N plus its answer. Clearing the
+    // memory and decoding all of it again made the wait before the first token
+    // grow with the conversation rather than with the new question. Keeping
+    // the common prefix and removing only the divergent tail turns that into
+    // reading just what the user typed.
+    //
+    // Truncation shifts every position, so the record no longer describes what
+    // is in memory and is discarded. One token of the prefix is always
+    // re-decoded, because the sampler needs logits for the final position.
+    llama_memory_t mem = llama_get_memory(s->ctx);
+    size_t common = 0;
+    if (!truncated) {
+        const size_t limit = std::min(s->cached.size(), (size_t) n_tok);
+        while (common < limit && s->cached[common] == toks[common]) ++common;
+    }
+    if (common > 0 && common == (size_t) n_tok) --common;
+    if (common > 0 && !llama_memory_seq_rm(mem, 0, (llama_pos) common, -1)) {
+        LOGw("context cannot be partially reused; rebuilding");
+        common = 0;
+    }
+    if (common == 0) {
+        llama_memory_clear(mem, true);
+    }
+    s->reused = (int) common;
+    LOGi("prompt %d tokens, %d reused from the previous turn", n_tok, s->reused);
+
     llama_sampler_reset(s->smpl);
-    for (int i = 0; i < n_tok; i += s->n_batch) {
+    for (int i = (int) common; i < n_tok; i += s->n_batch) {
         const int cur = std::min(s->n_batch, n_tok - i);
         batch_set_tokens(s->batch, toks.data() + i, cur, i);
         if (llama_process(s->ctx, LLAMA_PROCESS_TYPE_DECODE, s->batch)) {
             set_err("The model failed while reading the prompt (out of memory?).");
+            s->cached.clear();
             return -1;
         }
     }
+    s->cached.assign(toks.begin(), toks.end());
     s->n_cur = n_tok;
     return n_tok;
 }
@@ -600,6 +717,9 @@ static jstring jni_next(JNIEnv *env, jobject, jlong h) {
     }
     s->n_cur++;
     s->n_done++;
+    // The reply is part of the next turn's prompt, so recording it here is
+    // what lets a follow-up question reuse the whole conversation.
+    s->cached.push_back(tok);
     if (s->pending.empty() || !utf8_is_complete(s->pending)) {
         return utf8_to_jstring(env, "");
     }
@@ -661,6 +781,8 @@ static const JNINativeMethod kMethods[] = {
     {"nativeProbe",         "(Ljava/lang/String;)Ljava/lang/String;", (void *) jni_probe},
     {"nativeLoad",          "(Ljava/lang/String;IIIIZ)J",  (void *) jni_load},
     {"nativeFree",          "(J)V",                        (void *) jni_free},
+    {"nativeSetSampling",   "(JFIFFFI)V",                  (void *) jni_set_sampling},
+    {"nativeReusedTokens",  "(J)I",                        (void *) jni_reused_tokens},
     {"nativeModelInfo",     "(J)Ljava/lang/String;",       (void *) jni_model_info},
     {"nativeApplyTemplate", "(J[Ljava/lang/String;[Ljava/lang/String;)Ljava/lang/String;", (void *) jni_apply_template},
     {"nativeStart",         "(JLjava/lang/String;I)I",     (void *) jni_start},

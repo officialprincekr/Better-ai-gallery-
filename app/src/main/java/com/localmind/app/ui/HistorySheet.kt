@@ -5,7 +5,6 @@ import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
 import android.view.Gravity
-import android.view.View
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -19,7 +18,7 @@ import kotlin.math.roundToInt
 
 /**
  * The chat history screen with a live search box. Built in code so it needs no
- * layout file. Tapping a chat opens it; the trash button deletes it; Clear all
+ * layout file. Tapping a chat opens it; the Delete button deletes it; Clear all
  * empties the store. The list rebuilds itself on every keystroke from
  * ChatRepository.search, so search and list are always consistent.
  */
@@ -59,7 +58,7 @@ object HistorySheet {
 
         val dialog = AlertDialog.Builder(context)
             .setTitle("History")
-            .setView(scroller.let { root })
+            .setView(root)
             .setNegativeButton("Clear all", null)
             .setPositiveButton("Close", null)
             .create()
@@ -71,7 +70,7 @@ object HistorySheet {
             val items = repo.search(query)
             if (items.isEmpty()) {
                 listHolder.addView(TextView(context).apply {
-                    text = if (query.isBlank()) "No saved chats yet." else "No chats match \"$query\"."
+                    this.text = if (query.isBlank()) "No saved chats yet." else "No chats match \"$query\"."
                     setTextColor(muted)
                     setPadding(0, dp(context, 20), 0, dp(context, 20))
                     gravity = Gravity.CENTER
@@ -84,25 +83,25 @@ object HistorySheet {
                     gravity = Gravity.CENTER_VERTICAL
                     setPadding(0, dp(context, 12), 0, dp(context, 12))
                 }
-                val text = LinearLayout(context).apply {
+                val textColumn = LinearLayout(context).apply {
                     orientation = LinearLayout.VERTICAL
                     layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                     isClickable = true
                     setOnClickListener { onOpen(session); dialog.dismiss() }
                 }
-                text.addView(TextView(context).apply {
+                textColumn.addView(TextView(context).apply {
                     this.text = session.title
                     setTextColor(onSurface)
                     textSize = 15f
                     maxLines = 1
                 })
-                text.addView(TextView(context).apply {
+                textColumn.addView(TextView(context).apply {
                     this.text = "${session.messages.size} messages  \u00b7  ${fmt.format(Date(session.updatedAt))}"
                     setTextColor(muted)
                     textSize = 12f
                 })
-                val del = TextView(context).apply {
-                    text = "Delete"
+                val deleteButton = TextView(context).apply {
+                    this.text = "Delete"
                     setTextColor(accent)
                     textSize = 13f
                     setPadding(dp(context, 12), 0, 0, 0)
@@ -111,8 +110,8 @@ object HistorySheet {
                         rebuild(search.text.toString())
                     }
                 }
-                row.addView(text)
-                row.addView(del)
+                row.addView(textColumn)
+                row.addView(deleteButton)
                 listHolder.addView(row)
             }
         }

@@ -12,10 +12,13 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
+import android.view.Menu
+import android.view.MenuItem
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Toast
@@ -35,6 +38,12 @@ import com.localmind.app.engine.LlamaEngine
 import com.localmind.app.engine.LoadResult
 import com.localmind.app.engine.ModelStore
 import com.localmind.app.engine.Turn
+import com.localmind.app.history.ChatMessage
+import com.localmind.app.history.ChatRepository
+import com.localmind.app.history.ChatSession
+import com.localmind.app.privacy.IncognitoSession
+import com.localmind.app.settings.GenerationSettingsStore
+import com.localmind.app.workspace.Workspace
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
@@ -87,11 +96,25 @@ class MainActivity : AppCompatActivity() {
 
     private val prefs by lazy { getSharedPreferences(PREFS, Context.MODE_PRIVATE) }
 
+    // Feature modules. Each owns one concern and can be replaced on its own.
+    private lateinit var settingsStore: GenerationSettingsStore
+    private lateinit var chats: ChatRepository
+    private val incognito = IncognitoSession()
+    private var workspace = Workspace.DEFAULT
+
     private var modelPath: String? = null
     private var accelerator = Accelerator.CPU
     private var genJob: Job? = null
     private var diagnostics = ""
     private val history = mutableListOf<Turn>()
+
+    /** Identity of the chat being written to, so edits update rather than duplicate. */
+    private var currentChatId: String? = null
+    private var currentChatTitle: String = "New chat"
+
+    /** Turns replayed into the renderer once the page reports it is ready. */
+    private var pendingTranscript: List<Turn> = emptyList()
+    private var rendererReady = false
 
     /** System bar and IME insets, kept apart so either can update alone. */
     private var barTop = 0
@@ -118,7 +141,10 @@ class MainActivity : AppCompatActivity() {
         installKeyboardFallback()
 
         store = ModelStore(this)
+        settingsStore = GenerationSettingsStore(this)
+        chats = ChatRepository(this)
         engine.init()
+        engine.setSampling(settingsStore.current())
         LlamaEngine.loadError?.let {
             b.tvModel.text = getString(R.string.engine_error_title)
             alert(getString(R.string.engine_error_title), "The inference library did not load:\n\n$it")
@@ -147,6 +173,142 @@ class MainActivity : AppCompatActivity() {
         }
 
         restoreLastModel()
+    }
+
+    // ------------------------------------------------------------- menu
+
+    override fun onCreateOptionsMenu(menu: Menu): Boolean {
+        menuInflater.inflate(R.menu.main_menu, menu)
+        return true
+    }
+
+    override fun onPrepareOptionsMenu(menu: Menu): Boolean {
+        menu.findItem(R.id.action_incognito)?.isChecked = incognito.enabled
+        return super.onPrepareOptionsMenu(menu)
+    }
+
+    override fun onOptionsItemSelected(item: MenuItem): Boolean = when (item.itemId) {
+        R.id.action_new_chat -> { startNewChat(); true }
+        R.id.action_history -> { showHistory(); true }
+        R.id.action_settings -> { showSettings(); true }
+        R.id.action_incognito -> { toggleIncognito(!item.isChecked); true }
+        R.id.action_sections -> { showSections(); true }
+        else -> super.onOptionsItemSelected(item)
+    }
+
+    /**
+     * Applies new sampling to the running model immediately.
+     *
+     * llama.cpp's sampler chain is rebuilt in place, so nothing reloads and the
+     * conversation keeps its cached context. A system prompt is stored here and
+     * used on the next prompt; models whose template has no system role drop it
+     * automatically inside the engine.
+     */
+    private fun showSettings() {
+        SettingsSheet.show(this, settingsStore) { settings, systemPrompt ->
+            engine.setSampling(settings)
+            toast(getString(R.string.settings_applied))
+            if (systemPrompt.isNotBlank() && engine.isLoaded && !engine.supportsSystemRole) {
+                toast("This model's chat template has no system role, so the system prompt is ignored.")
+            }
+        }
+    }
+
+    private fun showHistory() {
+        HistorySheet.show(this, chats) { session -> openChat(session) }
+    }
+
+    private fun showSections() {
+        val entries = Workspace.entries
+        val labels = entries.map { if (it.available) it.title else "${it.title} (not yet)" }
+        AlertDialog.Builder(this)
+            .setTitle(R.string.sections_title)
+            .setSingleChoiceItems(labels.toTypedArray(), entries.indexOf(workspace)) { dialog, which ->
+                val picked = entries[which]
+                dialog.dismiss()
+                if (picked.available) {
+                    workspace = picked
+                    toast("${picked.title} section")
+                } else {
+                    // Honest refusal: a text GGUF cannot produce media, so the
+                    // section says what it needs instead of failing silently.
+                    alert(picked.title, picked.note)
+                }
+            }
+            .setNegativeButton(R.string.diagnostics_close, null)
+            .show()
+    }
+
+    /**
+     * Incognito can be switched at any point in a conversation.
+     *
+     * The engine still receives every turn, so context is unbroken; only the
+     * turns marked private are withheld from disk. Leaving incognito resumes
+     * saving for later turns without retroactively exposing the private ones.
+     */
+    private fun toggleIncognito(enable: Boolean) {
+        incognito.setEnabled(enable)
+        invalidateOptionsMenu()
+        b.toolbar.subtitle =
+            if (enable) getString(R.string.incognito_subtitle) else getString(R.string.app_subtitle)
+        toast(getString(if (enable) R.string.incognito_on else R.string.incognito_off))
+    }
+
+    private fun startNewChat() {
+        if (genJob?.isActive == true) { toast(getString(R.string.still_answering)); return }
+        saveChat()
+        history.clear()
+        incognito.reset()
+        invalidateOptionsMenu()
+        b.toolbar.subtitle = getString(R.string.app_subtitle)
+        currentChatId = null
+        currentChatTitle = "New chat"
+        resetTranscript(emptyList())
+    }
+
+    private fun openChat(session: ChatSession) {
+        if (genJob?.isActive == true) { toast(getString(R.string.still_answering)); return }
+        saveChat()
+        history.clear()
+        session.messages.forEach { history.add(Turn(it.role, it.content)) }
+        incognito.reset()
+        invalidateOptionsMenu()
+        b.toolbar.subtitle = getString(R.string.app_subtitle)
+        currentChatId = session.id
+        currentChatTitle = session.title
+        resetTranscript(history.toList())
+    }
+
+    /**
+     * Persists the public part of this conversation.
+     *
+     * Incognito turns are filtered out here rather than at capture time, so the
+     * live context the model sees is never altered by the privacy setting.
+     */
+    private fun saveChat() {
+        if (history.isEmpty()) return
+        val keep = incognito.publicIndexes(history.size)
+            .mapNotNull { history.getOrNull(it) }
+            .map { ChatMessage(it.role, it.content) }
+        if (keep.isEmpty()) return
+        val id = currentChatId ?: ChatSession().id.also { currentChatId = it }
+        chats.save(ChatSession(id = id, title = currentChatTitle, messages = keep))
+    }
+
+    /**
+     * Clears the transcript by reloading the renderer, then replays the given
+     * turns once the page reports ready. Replaying before onPageFinished would
+     * race the load and silently drop messages.
+     */
+    private fun resetTranscript(turns: List<Turn>) {
+        pendingTranscript = turns
+        rendererReady = false
+        b.webChat.loadUrl("file:///android_asset/chat.html")
+    }
+
+    private fun replayTranscript() {
+        pendingTranscript.forEach { addMessage(it.role, it.content) }
+        pendingTranscript = emptyList()
     }
 
     // ------------------------------------------------------------- startup
@@ -390,6 +552,14 @@ class MainActivity : AppCompatActivity() {
         b.webChat.settings.javaScriptEnabled = true
         b.webChat.settings.allowFileAccess = true
         b.webChat.setBackgroundColor(Color.BLACK)
+        // Restored turns are replayed only after the page is ready, otherwise
+        // the first messages race the load and vanish.
+        b.webChat.webViewClient = object : WebViewClient() {
+            override fun onPageFinished(view: WebView?, url: String?) {
+                rendererReady = true
+                replayTranscript()
+            }
+        }
         b.webChat.addJavascriptInterface(object {
             @JavascriptInterface
             fun copyText(text: String) {
@@ -477,6 +647,10 @@ class MainActivity : AppCompatActivity() {
                 loadSeconds = (SystemClock.elapsedRealtime() - startedAt) / 1000.0
                 prefs.edit().remove(KEY_LOADING).remove(KEY_LOADING_MODE).commit()
 
+                // A fresh handle starts with default sampling, so the user's
+                // stored preset is re-applied after every successful load.
+                if (r.ok) engine.setSampling(settingsStore.current())
+
                 b.btnImport.isEnabled = true
                 b.btnSend.isEnabled = r.ok
                 diagnostics = buildDiagnostics(f, r, free)
@@ -518,13 +692,16 @@ class MainActivity : AppCompatActivity() {
         if (!engine.isLoaded || loadMutex.isLocked) { toast(getString(R.string.model_not_ready)); return }
 
         b.etInput.setText("")
+        // The turn is marked before it is appended, so a message typed while
+        // incognito is on never reaches disk even though the model still sees it.
+        incognito.markTurn(history.size)
         history.add(Turn("user", text))
+        if (currentChatTitle == "New chat") currentChatTitle = text
         addMessage("user", text)
         addMessage("assistant", "")
 
-        val prompt = engine.formatPrompt(history)
+        val prompt = engine.formatPrompt(history, settingsStore.systemPrompt)
         val sb = StringBuilder()
-        var tokens = 0
         val started = SystemClock.elapsedRealtime()
         lastFirstTokenSeconds = 0.0
         setGeneratingUi(true)
@@ -534,20 +711,26 @@ class MainActivity : AppCompatActivity() {
         b.tvStats.text = getString(R.string.generating_waiting)
 
         genJob = lifecycleScope.launch {
+            var sawFirst = false
             try {
                 engine.generate(prompt).collect { piece ->
                     sb.append(piece)
-                    tokens++
-                    if (tokens == 1) {
+                    if (!sawFirst) {
+                        sawFirst = true
                         lastFirstTokenSeconds =
                             (SystemClock.elapsedRealtime() - started) / 1000.0
                     }
                     streamAssistant(sb.toString())
-                    updateStats(tokens, started)
+                    updateStats(started)
                 }
-                updateStats(tokens, started)
-                if (sb.isBlank()) streamAssistant("_(no output, try a shorter question)_")
-                else history.add(Turn("assistant", sb.toString()))
+                updateStats(started)
+                if (sb.isBlank()) {
+                    streamAssistant("_(no output, try a shorter question)_")
+                } else {
+                    incognito.markTurn(history.size)
+                    history.add(Turn("assistant", sb.toString()))
+                    saveChat()
+                }
             } finally {
                 // Finalises any equation that was held back mid stream.
                 b.webChat.evaluateJavascript("if(window.finishLast)finishLast();", null)
@@ -556,7 +739,14 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun updateStats(tokens: Int, startedMs: Long) {
+    /**
+     * Speed is reported from the engine's decode count, not from the number of
+     * emitted strings: the native side returns an empty piece while a UTF-8
+     * sequence is incomplete and buffers text while a stop marker may still be
+     * forming, so counting emissions once showed a full sentence as "1 tokens".
+     */
+    private fun updateStats(startedMs: Long) {
+        val tokens = engine.lastGeneratedTokens
         val secs = (SystemClock.elapsedRealtime() - startedMs) / 1000.0
         val tps = if (secs > 0) tokens / secs else 0.0
         lastTokensPerSecond = tps
@@ -628,12 +818,23 @@ class MainActivity : AppCompatActivity() {
             append("Running: ${r.gpuLayers} GPU layers, context ${r.contextSize}, ")
             append("${engine.activeThreads} threads, ${if (engine.activeMmap) "mapped" else "direct read"}\n")
             append(String.format(Locale.US, "Load took: %.1f s\n", loadSeconds))
+            val s = engine.sampling
+            append("Preset: ${settingsStore.presetName}\n")
+            append(String.format(
+                Locale.US,
+                "Sampling: temp %.2f, top-k %d, top-p %.2f, min-p %.2f, repeat %.2f, max reply %d\n",
+                s.temp, s.topK, s.topP, s.minP, s.repeatPenalty, s.maxTokens,
+            ))
+            append("System prompt: ${if (settingsStore.systemPrompt.isBlank()) "none" else "set"}")
+            append(if (engine.supportsSystemRole) "\n" else " (template has no system role)\n")
             if (lastTokensPerSecond > 0.0) {
                 append(String.format(
                     Locale.US,
-                    "Last reply: %.2f tokens/s, first token after %.1f s\n",
-                    lastTokensPerSecond, lastFirstTokenSeconds,
+                    "Last reply: %d tokens, %.2f tokens/s, first token after %.1f s\n",
+                    engine.lastGeneratedTokens, lastTokensPerSecond, lastFirstTokenSeconds,
                 ))
+                append("Prompt: ${engine.lastPromptTokens} tokens, ")
+                append("${engine.lastReusedTokens} reused from the previous turn\n")
             } else {
                 append("Last reply: nothing generated yet\n")
             }
@@ -689,6 +890,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun totalRam(): Long = memInfo().totalMem
+
     private fun freeRam(): Long = memInfo().availMem
 
     private fun fmt(bytes: Long): String = when {

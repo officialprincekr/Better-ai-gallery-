@@ -27,4 +27,15 @@
     <string name="engine_error_title">Inference engine unavailable</string>
     <string name="copied">Copied</string>
     <string name="generating_waiting">Generating — first token may take a few seconds on slow devices…</string>
+
+    <string name="menu_new_chat">New chat</string>
+    <string name="menu_history">History</string>
+    <string name="menu_settings">Generation settings</string>
+    <string name="menu_incognito">Incognito</string>
+    <string name="menu_sections">Sections</string>
+    <string name="incognito_subtitle">Incognito · this chat is not saved</string>
+    <string name="incognito_on">Incognito on. Nothing from here is saved, and the conversation keeps its context.</string>
+    <string name="incognito_off">Incognito off. New messages are saved again.</string>
+    <string name="settings_applied">Settings applied to the next reply</string>
+    <string name="sections_title">Sections</string>
 </resources>

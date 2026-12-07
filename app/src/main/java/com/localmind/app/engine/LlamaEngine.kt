@@ -140,6 +140,19 @@ class LlamaEngine {
     var lastPromptTokens: Int = 0; private set
     var lastReusedTokens: Int = 0; private set
 
+    /**
+     * Tokens decoded in the reply being generated.
+     *
+     * This is the real token count. Counting emitted strings instead
+     * undercounts badly: the native side returns an empty string while a UTF-8
+     * sequence is incomplete, and buffers text whenever a stop marker might
+     * still be forming, so one visible chunk can cover many tokens.
+     */
+    var lastGeneratedTokens: Int = 0; private set
+
+    /** Whether the loaded model's own template accepts a system role. */
+    var supportsSystemRole: Boolean = true; private set
+
     fun init() {
         if (loadError != null) return
         nativeInit()
@@ -237,6 +250,7 @@ class LlamaEngine {
                 activeContext = a.ctx
                 activeThreads = threads
                 activeMmap = a.mmap
+                supportsSystemRole = probeSystemRole()
                 applySampling()
                 return LoadResult(
                     ok = true,
@@ -255,6 +269,26 @@ class LlamaEngine {
         return LoadResult(false, 0, 0, "", errors.joinToString("\n\n"), false)
     }
 
+    /**
+     * Asks the model's own template to format a system turn once, at load time.
+     *
+     * Several widely used templates, Gemma's among them, have no system role
+     * and make the formatter fail outright. Discovering that here means a user
+     * who sets a system prompt gets it silently dropped on those models instead
+     * of an unusable chat.
+     */
+    private fun probeSystemRole(): Boolean {
+        if (handle == 0L) return false
+        val formatted = runCatching {
+            nativeApplyTemplate(
+                handle,
+                arrayOf("system", "user"),
+                arrayOf("probe", "probe"),
+            )
+        }.getOrDefault("")
+        return formatted.isNotBlank()
+    }
+
     fun unload() {
         if (handle != 0L) {
             nativeFree(handle)
@@ -266,35 +300,59 @@ class LlamaEngine {
         activeMmap = true
         lastPromptTokens = 0
         lastReusedTokens = 0
+        lastGeneratedTokens = 0
+        supportsSystemRole = true
     }
 
     fun stop() {
         if (handle != 0L) nativeStop(handle)
     }
 
-    fun formatPrompt(history: List<Turn>): String {
+    /**
+     * Renders the transcript with the model's own chat template.
+     *
+     * The system prompt is included only when this model's template accepts
+     * one; if the formatter still fails with it, the transcript is rendered
+     * again without it rather than returning nothing.
+     */
+    fun formatPrompt(history: List<Turn>, systemPrompt: String = ""): String {
         if (handle == 0L) return ""
         val clean = history
             .map { Turn(it.role, stripTemplateMarkers(it.content)) }
             .filter { it.content.isNotBlank() }
         if (clean.isEmpty()) return ""
-        return nativeApplyTemplate(
-            handle,
-            clean.map { it.role }.toTypedArray(),
-            clean.map { it.content }.toTypedArray(),
-        )
+
+        val system = systemPrompt.trim()
+        if (system.isNotEmpty() && supportsSystemRole) {
+            val withSystem = listOf(Turn("system", system)) + clean
+            val formatted = render(withSystem)
+            if (formatted.isNotBlank()) return formatted
+            supportsSystemRole = false
+        }
+        return render(clean)
     }
+
+    private fun render(turns: List<Turn>): String = runCatching {
+        nativeApplyTemplate(
+            handle,
+            turns.map { it.role }.toTypedArray(),
+            turns.map { it.content }.toTypedArray(),
+        )
+    }.getOrDefault("")
 
     /** maxTokens <= 0 uses the active preset's reply limit. */
     fun generate(prompt: String, maxTokens: Int = 0): Flow<String> = flow {
         if (handle == 0L) return@flow
         val limit = if (maxTokens > 0) maxTokens else sampling.maxTokens
+        lastGeneratedTokens = 0
         val n = nativeStart(handle, prompt, limit)
         if (n < 0) return@flow
         lastPromptTokens = n
         lastReusedTokens = runCatching { nativeReusedTokens(handle) }.getOrDefault(0)
         while (true) {
             val piece = nativeNext(handle) ?: break
+            // One decode step happened, whether or not it produced visible text.
+            lastGeneratedTokens++
             if (piece.isEmpty()) continue
             val clean = stripTemplateMarkers(piece)
             if (clean.isNotEmpty()) emit(clean)

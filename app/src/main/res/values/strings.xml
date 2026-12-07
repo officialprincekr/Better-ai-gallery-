@@ -2,12 +2,14 @@
 <resources>
     <string name="app_name">LocalMind</string>
     <string name="app_subtitle">Private AI on your device</string>
-    <string name="action_choose_model">Choose GGUF</string>
+    <string name="action_choose_model">Choose GGUF model</string>
     <string name="accelerator">Accelerator</string>
     <string name="hint_message">Message your local model</string>
     <string name="action_send">Send</string>
     <string name="action_stop">Stop</string>
+    <string name="action_scroll_bottom">Scroll to latest message</string>
     <string name="model_card_placeholder">No model loaded. Choose a GGUF file to begin.</string>
+    <string name="model_chip_placeholder">Choose model</string>
     <string name="copying_model">Copying the model into app storage…</string>
     <string name="loading_model">Loading %1$s on %2$s…</string>
     <string name="load_failed_short">Did not load. Tap here for the full report.</string>
@@ -27,15 +29,19 @@
     <string name="engine_error_title">Inference engine unavailable</string>
     <string name="copied">Copied</string>
     <string name="generating_waiting">Generating — first token may take a few seconds on slow devices…</string>
+    <string name="search_chats">Search chats</string>
+    <string name="no_saved_chats">No saved chats yet</string>
+    <string name="drawer_open">Open navigation drawer</string>
+    <string name="drawer_close">Close navigation drawer</string>
 
     <string name="menu_new_chat">New chat</string>
     <string name="menu_history">History</string>
     <string name="menu_settings">Generation settings</string>
     <string name="menu_incognito">Incognito</string>
-    <string name="menu_sections">Sections</string>
+    <string name="menu_sections">Workspaces</string>
     <string name="incognito_subtitle">Incognito · this chat is not saved</string>
     <string name="incognito_on">Incognito on. Nothing from here is saved, and the conversation keeps its context.</string>
     <string name="incognito_off">Incognito off. New messages are saved again.</string>
     <string name="settings_applied">Settings applied to the next reply</string>
-    <string name="sections_title">Sections</string>
+    <string name="sections_title">Workspaces</string>
 </resources>

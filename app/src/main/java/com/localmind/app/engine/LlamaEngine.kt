@@ -26,7 +26,9 @@ data class Turn(val role: String, val content: String)
  *
  * Every method below except nativeDeviceVulkanVersion is bound by
  * RegisterNatives in JNI_OnLoad. The Vulkan probe uses ordinary JNI name
- * lookup because it is compiled only into the GPU APK.
+ * lookup because it is compiled only into the GPU APK. A method registered in
+ * C++ but missing here makes RegisterNatives fail the whole library, so the
+ * two lists must always change together.
  */
 class LlamaEngine {
 
@@ -105,6 +107,11 @@ class LlamaEngine {
         path: String, gpuLayers: Int, nCtx: Int, nThreads: Int, nBatch: Int, useMmap: Boolean,
     ): Long
     private external fun nativeFree(handle: Long)
+    private external fun nativeSetSampling(
+        handle: Long, temp: Float, topK: Int, topP: Float, minP: Float,
+        repeatPenalty: Float, repeatLastN: Int,
+    )
+    private external fun nativeReusedTokens(handle: Long): Int
     private external fun nativeModelInfo(handle: Long): String
     private external fun nativeApplyTemplate(
         handle: Long, roles: Array<String>, contents: Array<String>,
@@ -126,6 +133,13 @@ class LlamaEngine {
     var requestedGpuLayers: Int = 0; private set
     var fitGpuLayers: Int = 0; private set
 
+    /** Sampling applied to every load and every reply. Defaults to Auto. */
+    var sampling: SamplingSettings = SamplingPreset.DEFAULT.settings; private set
+
+    /** Prompt tokens of the last reply that were served from memory. */
+    var lastPromptTokens: Int = 0; private set
+    var lastReusedTokens: Int = 0; private set
+
     fun init() {
         if (loadError != null) return
         nativeInit()
@@ -145,6 +159,23 @@ class LlamaEngine {
 
     fun probe(path: String): String =
         if (loadError != null) "" else runCatching { nativeProbe(path) }.getOrDefault("")
+
+    /**
+     * Changes how tokens are chosen. Takes effect on the next reply and never
+     * reloads the model, so switching presets is instant.
+     */
+    fun setSampling(settings: SamplingSettings) {
+        sampling = settings
+        applySampling()
+    }
+
+    private fun applySampling() {
+        if (handle == 0L) return
+        val s = sampling
+        runCatching {
+            nativeSetSampling(handle, s.temp, s.topK, s.topP, s.minP, s.repeatPenalty, s.repeatLastN)
+        }
+    }
 
     fun load(
         path: String,
@@ -206,6 +237,7 @@ class LlamaEngine {
                 activeContext = a.ctx
                 activeThreads = threads
                 activeMmap = a.mmap
+                applySampling()
                 return LoadResult(
                     ok = true,
                     gpuLayers = a.gpu,
@@ -232,6 +264,8 @@ class LlamaEngine {
         activeContext = 0
         activeThreads = 0
         activeMmap = true
+        lastPromptTokens = 0
+        lastReusedTokens = 0
     }
 
     fun stop() {
@@ -251,9 +285,14 @@ class LlamaEngine {
         )
     }
 
-    fun generate(prompt: String, maxTokens: Int = 1024): Flow<String> = flow {
+    /** maxTokens <= 0 uses the active preset's reply limit. */
+    fun generate(prompt: String, maxTokens: Int = 0): Flow<String> = flow {
         if (handle == 0L) return@flow
-        if (nativeStart(handle, prompt, maxTokens) < 0) return@flow
+        val limit = if (maxTokens > 0) maxTokens else sampling.maxTokens
+        val n = nativeStart(handle, prompt, limit)
+        if (n < 0) return@flow
+        lastPromptTokens = n
+        lastReusedTokens = runCatching { nativeReusedTokens(handle) }.getOrDefault(0)
         while (true) {
             val piece = nativeNext(handle) ?: break
             if (piece.isEmpty()) continue

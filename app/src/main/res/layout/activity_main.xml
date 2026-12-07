@@ -13,6 +13,9 @@
         android:layout_width="0dp"
         android:layout_height="?attr/actionBarSize"
         android:background="@color/surface"
+        android:minHeight="52dp"
+        android:paddingStart="4dp"
+        android:paddingEnd="2dp"
         app:title="@string/app_name"
         app:subtitle="@string/app_subtitle"
         app:titleTextColor="@color/on_surface"
@@ -29,12 +32,12 @@
         android:layout_height="wrap_content"
         android:layout_marginStart="12dp"
         android:layout_marginEnd="12dp"
-        android:layout_marginTop="4dp"
+        android:layout_marginTop="2dp"
         android:clickable="true"
         android:focusable="true"
         android:foreground="?attr/selectableItemBackground"
         app:cardBackgroundColor="@color/surface_variant"
-        app:cardCornerRadius="20dp"
+        app:cardCornerRadius="16dp"
         app:cardElevation="0dp"
         app:strokeWidth="1dp"
         app:strokeColor="@color/outline"
@@ -46,7 +49,10 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:orientation="vertical"
-            android:padding="12dp">
+            android:paddingStart="10dp"
+            android:paddingTop="9dp"
+            android:paddingEnd="10dp"
+            android:paddingBottom="8dp">
 
             <LinearLayout
                 android:layout_width="match_parent"
@@ -59,7 +65,7 @@
                     android:id="@+id/btnImport"
                     style="@style/Widget.Material3.Button.TonalButton"
                     android:layout_width="wrap_content"
-                    android:layout_height="48dp"
+                    android:layout_height="44dp"
                     android:minWidth="0dp"
                     android:insetTop="0dp"
                     android:insetBottom="0dp"
@@ -68,7 +74,7 @@
                 <Spinner
                     android:id="@+id/spinnerBackend"
                     android:layout_width="0dp"
-                    android:layout_height="48dp"
+                    android:layout_height="44dp"
                     android:layout_marginStart="8dp"
                     android:layout_weight="1"
                     android:background="@drawable/bg_spinner"
@@ -80,9 +86,9 @@
                 android:id="@+id/tvModel"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="10dp"
-                android:ellipsize="end"
-                android:maxLines="2"
+                android:layout_marginTop="8dp"
+                android:ellipsize="middle"
+                android:maxLines="1"
                 android:text="@string/model_card_placeholder"
                 android:textAppearance="@style/TextAppearance.Material3.BodyMedium"
                 android:textColor="@color/on_surface" />
@@ -91,12 +97,12 @@
                 android:id="@+id/tvStats"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="3dp"
+                android:layout_marginTop="2dp"
                 android:ellipsize="end"
                 android:maxLines="1"
                 android:textAppearance="@style/TextAppearance.Material3.LabelSmall"
                 android:textColor="@color/on_surface_variant"
-                tools:text="24 tokens, 18.4 per second" />
+                tools:text="24 tokens · 18.4 per second · first token 1.2s" />
         </LinearLayout>
     </com.google.android.material.card.MaterialCardView>
 
@@ -104,29 +110,23 @@
         android:id="@+id/webChat"
         android:layout_width="0dp"
         android:layout_height="0dp"
-        android:layout_marginTop="4dp"
+        android:layout_marginTop="2dp"
         android:background="@color/surface"
         app:layout_constraintTop_toBottomOf="@id/modelCard"
         app:layout_constraintBottom_toTopOf="@id/composerCard"
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintEnd_toEndOf="parent" />
 
-    <!--
-      The composer is pinned to the parent bottom. MainActivity adds the IME
-      inset to the root's bottom padding, which lifts this card above the
-      keyboard on every supported release, including Android 15 edge-to-edge
-      where adjustResize alone is no longer dependable.
-    -->
     <com.google.android.material.card.MaterialCardView
         android:id="@+id/composerCard"
         android:layout_width="0dp"
         android:layout_height="wrap_content"
-        android:layout_marginStart="8dp"
+        android:layout_marginStart="10dp"
         android:layout_marginTop="4dp"
-        android:layout_marginEnd="8dp"
+        android:layout_marginEnd="10dp"
         android:layout_marginBottom="8dp"
         app:cardBackgroundColor="@color/surface_container"
-        app:cardCornerRadius="24dp"
+        app:cardCornerRadius="22dp"
         app:cardElevation="0dp"
         app:strokeWidth="1dp"
         app:strokeColor="@color/outline"
@@ -137,13 +137,13 @@
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:minHeight="64dp"
+            android:minHeight="60dp"
             android:gravity="bottom"
             android:orientation="horizontal"
             android:paddingStart="16dp"
-            android:paddingTop="6dp"
+            android:paddingTop="5dp"
             android:paddingEnd="6dp"
-            android:paddingBottom="6dp">
+            android:paddingBottom="5dp">
 
             <EditText
                 android:id="@+id/etInput"

@@ -84,13 +84,21 @@ class LlamaEngine {
             "<|tool_response>", "<tool_response|>",
         )
 
-        fun stripTemplateMarkers(text: String): String {
+        /**
+         * Removes template control text without damaging streamed whitespace.
+         *
+         * Token pieces frequently contain a trailing or standalone space. The
+         * old implementation called trimEnd() on every piece, joining output as
+         * "17.This" and breaking Markdown such as "**Step 1:**". Completed
+         * history may be trimmed, but live pieces must preserve every space.
+         */
+        fun stripTemplateMarkers(text: String, trimTrailingWhitespace: Boolean = true): String {
             if (text.isEmpty()) return text
             var out = text
             for (marker in TEMPLATE_MARKERS) {
                 if (out.contains(marker)) out = out.replace(marker, "")
             }
-            return out.trimEnd()
+            return if (trimTrailingWhitespace) out.trimEnd() else out
         }
     }
 
@@ -140,14 +148,7 @@ class LlamaEngine {
     var lastPromptTokens: Int = 0; private set
     var lastReusedTokens: Int = 0; private set
 
-    /**
-     * Tokens decoded in the reply being generated.
-     *
-     * This is the real token count. Counting emitted strings instead
-     * undercounts badly: the native side returns an empty string while a UTF-8
-     * sequence is incomplete, and buffers text whenever a stop marker might
-     * still be forming, so one visible chunk can cover many tokens.
-     */
+    /** Tokens decoded in the reply being generated. */
     var lastGeneratedTokens: Int = 0; private set
 
     /** Whether the loaded model's own template accepts a system role. */
@@ -173,10 +174,7 @@ class LlamaEngine {
     fun probe(path: String): String =
         if (loadError != null) "" else runCatching { nativeProbe(path) }.getOrDefault("")
 
-    /**
-     * Changes how tokens are chosen. Takes effect on the next reply and never
-     * reloads the model, so switching presets is instant.
-     */
+    /** Changes how tokens are chosen without reloading the model. */
     fun setSampling(settings: SamplingSettings) {
         sampling = settings
         applySampling()
@@ -269,14 +267,6 @@ class LlamaEngine {
         return LoadResult(false, 0, 0, "", errors.joinToString("\n\n"), false)
     }
 
-    /**
-     * Asks the model's own template to format a system turn once, at load time.
-     *
-     * Several widely used templates, Gemma's among them, have no system role
-     * and make the formatter fail outright. Discovering that here means a user
-     * who sets a system prompt gets it silently dropped on those models instead
-     * of an unusable chat.
-     */
     private fun probeSystemRole(): Boolean {
         if (handle == 0L) return false
         val formatted = runCatching {
@@ -308,13 +298,7 @@ class LlamaEngine {
         if (handle != 0L) nativeStop(handle)
     }
 
-    /**
-     * Renders the transcript with the model's own chat template.
-     *
-     * The system prompt is included only when this model's template accepts
-     * one; if the formatter still fails with it, the transcript is rendered
-     * again without it rather than returning nothing.
-     */
+    /** Renders the transcript with the model's own chat template. */
     fun formatPrompt(history: List<Turn>, systemPrompt: String = ""): String {
         if (handle == 0L) return ""
         val clean = history
@@ -351,10 +335,11 @@ class LlamaEngine {
         lastReusedTokens = runCatching { nativeReusedTokens(handle) }.getOrDefault(0)
         while (true) {
             val piece = nativeNext(handle) ?: break
-            // One decode step happened, whether or not it produced visible text.
             lastGeneratedTokens++
             if (piece.isEmpty()) continue
-            val clean = stripTemplateMarkers(piece)
+            // Do not trim a streamed piece: a piece may be exactly " " or end
+            // in the only separator between two words.
+            val clean = stripTemplateMarkers(piece, trimTrailingWhitespace = false)
             if (clean.isNotEmpty()) emit(clean)
         }
     }.flowOn(Dispatchers.Default)

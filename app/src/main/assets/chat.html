@@ -65,6 +65,16 @@ var SLOT_CLOSE = '@@';
   }
 })();
 
+/* Model output is untrusted. A tapped link must never navigate this page,
+   which would replace the whole transcript, so every link tap is swallowed. */
+document.addEventListener('click', function(e){
+  var n = e.target;
+  while (n && n !== document) {
+    if (n.tagName === 'A') { e.preventDefault(); e.stopPropagation(); return; }
+    n = n.parentNode;
+  }
+}, true);
+
 function copy(t){
   if (window.Android && window.Android.copyText) window.Android.copyText(t);
   else if (navigator.clipboard) navigator.clipboard.writeText(t);

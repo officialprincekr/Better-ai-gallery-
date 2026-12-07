@@ -6,30 +6,64 @@
 <script src="marked.min.js"></script>
 <script src="purify.min.js"></script>
 <style>
-:root{color-scheme:dark;--bg:#000;--panel:#111116;--user:#251b38;--userLine:#493468;--accent:#a78bfa;--text:#f5f3fa;--muted:#aaa5b2;--line:#2d2d35;--bad:#ffb4ab}
+:root{color-scheme:dark;--bg:#000;--panel:#0e0e12;--user:#1d1a26;--userLine:#35304a;--accent:#a78bfa;--text:#f5f3fa;--muted:#a19cab;--line:#26262e;--bad:#ffb4ab}
 *{box-sizing:border-box}
 html,body{background:var(--bg);color:var(--text)}
-body{font-family:Roboto,system-ui,sans-serif;margin:0;padding:10px 10px 22px;font-size:15px;line-height:1.55;-webkit-text-size-adjust:100%}
+body{font-family:Roboto,system-ui,sans-serif;margin:0;padding:12px 14px 24px;font-size:15.5px;line-height:1.65;-webkit-text-size-adjust:100%}
 .banner{background:#2a1416;border:1px solid #5d2a2e;color:var(--bad);border-radius:12px;padding:10px 12px;margin:0 0 10px;font-size:13px}
-.msg{border-radius:18px;padding:31px 14px 14px;margin:10px 0;position:relative;overflow-wrap:anywhere}
-.user{background:var(--user);border:1px solid var(--userLine)}
-.assistant{background:var(--panel);border:1px solid var(--line)}
-.role{position:absolute;top:9px;left:14px;font-size:10px;letter-spacing:.08em;color:var(--muted);text-transform:uppercase}
-.copybar{position:absolute;top:7px;right:8px}
-.cbtn{font-size:11px;background:#222229;color:#d8d4df;border:1px solid #393943;border-radius:8px;padding:4px 9px;font-family:inherit}
+
+/* Claude-style transcript: user bubbles on the right, assistant as plain text. */
+.msg{position:relative;overflow-wrap:anywhere;margin:6px 0 18px}
+.user{margin-left:auto;max-width:86%;width:fit-content;background:var(--user);border:1px solid var(--userLine);border-radius:18px 18px 6px 18px;padding:10px 14px}
+.assistant{padding:22px 0 0}
+.role{position:absolute;top:0;left:0;font-size:11px;letter-spacing:.06em;color:var(--muted);text-transform:uppercase;display:flex;align-items:center;gap:6px}
+.role:before{content:"";width:7px;height:7px;border-radius:50%;background:var(--accent)}
+.user .role{display:none}
+.copybar{display:flex;justify-content:flex-end;margin-top:6px}
+.user .copybar{display:none}
+.cbtn{font-size:11px;background:#1b1b21;color:#d8d4df;border:1px solid #33333c;border-radius:8px;padding:4px 10px;font-family:inherit}
 .cbtn:active{background:var(--accent);color:#100b18}
-pre{background:#08080b;border:1px solid #2b2b34;padding:12px;border-radius:12px;overflow-x:auto;position:relative}
+
+/* Typography and spacing inside a reply. */
+.body > :first-child{margin-top:0}
+.body > :last-child{margin-bottom:0}
+.body p{margin:0 0 12px}
+.body h1,.body h2,.body h3,.body h4{line-height:1.3;margin:18px 0 8px;font-weight:600}
+.body h1{font-size:1.3em}.body h2{font-size:1.18em}.body h3{font-size:1.07em}.body h4{font-size:1em}
+.body ul,.body ol{margin:0 0 12px;padding-left:22px}
+.body li{margin:4px 0}
+.body li > p{margin:0 0 6px}
+.body strong{font-weight:600;color:#fff}
+.body blockquote{margin:0 0 12px;padding:2px 0 2px 12px;border-left:3px solid var(--userLine);color:#d6d2de}
+.body hr{border:0;border-top:1px solid var(--line);margin:16px 0}
+pre{background:#08080b;border:1px solid #2b2b34;padding:34px 12px 12px;border-radius:12px;overflow-x:auto;position:relative;margin:0 0 12px}
 code{font-family:ui-monospace,Menlo,monospace;font-size:13px;color:#e9e5f0}
-.tablewrap{overflow-x:auto}
+:not(pre) > code{background:#1a1a20;border:1px solid #2b2b34;border-radius:6px;padding:1px 5px}
+.tablewrap{overflow-x:auto;margin:0 0 12px}
 table{border-collapse:collapse;width:100%}
 th,td{border-bottom:1px solid var(--line);padding:7px 8px;text-align:left;white-space:nowrap}
-.mathblock{margin:10px 0;position:relative}
+
+/* Maths. */
+.mathblock{margin:12px 0 14px;position:relative}
 .mathscroll{overflow-x:auto;overflow-y:hidden;padding:6px 0}
 .katex-display{margin:0}
 .mathinline{cursor:pointer}
 .mathbad{color:var(--muted);font-style:italic;font-size:13px}
 .texbtn{font-size:10px;color:var(--accent);background:none;border:0;padding:2px 4px;font-family:inherit}
 .pending{color:var(--muted);letter-spacing:.2em}
+
+/* Thinking: live indicator and collapsible reasoning panel. */
+.thinking-live{display:flex;align-items:center;gap:8px;color:var(--muted);font-size:14px}
+.dots span{display:inline-block;width:5px;height:5px;margin-right:3px;border-radius:50%;background:var(--accent);animation:lmblink 1.2s infinite both}
+.dots span:nth-child(2){animation-delay:.2s}.dots span:nth-child(3){animation-delay:.4s}
+@keyframes lmblink{0%,80%,100%{opacity:.2}40%{opacity:1}}
+details.think{border:1px solid var(--line);border-radius:12px;margin:0 0 12px;background:var(--panel)}
+details.think summary{cursor:pointer;padding:8px 12px;color:var(--muted);font-size:13px;list-style:none}
+details.think summary::-webkit-details-marker{display:none}
+details.think summary:before{content:"\25B8  "}
+details.think[open] summary:before{content:"\25BE  "}
+details.think .thinkbody{padding:0 12px 10px;color:#bdb8c6;font-size:13.5px;white-space:pre-wrap}
+
 .empty{color:#8f8a99;text-align:center;margin-top:34%;font-size:14px;line-height:1.7}
 .empty strong{color:#ddd8e5;font-weight:500}
 a{color:#bca7ff}
@@ -42,16 +76,22 @@ a{color:#bca7ff}
  *
  * Equations are rendered by calling katex.renderToString() on every maths
  * segment this file finds itself. The auto-render contrib plugin is
- * deliberately not used: when it is absent the app silently prints raw LaTeX,
- * which is exactly the bug this renderer replaces.
+ * deliberately not used: when it is absent the app silently prints raw LaTeX.
+ *
+ * Placeholders ("slots") use Unicode private-use characters U+E000 / U+E001.
+ * Models never emit them, markdown never alters them, and the maths regexes
+ * refuse to match across them. The previous ASCII marker (@@LMn@@) could be
+ * captured inside a maths span and then typeset by KaTeX, which is how
+ * "@@LM0@@" appeared in replies.
  * ------------------------------------------------------------------------- */
 
 var chat = document.getElementById('chat');
 var sources = [];
-var SLOT_OPEN = '@@LM';
-var SLOT_CLOSE = '@@';
+var SO = '\uE000';
+var SC = '\uE001';
+var SLOT_RE = /\uE000(\d+)\uE001/g;
+var SLOT_PARA_RE = /<p>\s*\uE000(\d+)\uE001\s*<\/p>/g;
 
-/* A missing library must be visible, never a silently unrendered equation. */
 (function boot(){
   var missing = [];
   if (typeof katex === 'undefined' || !katex.renderToString) missing.push('KaTeX');
@@ -65,8 +105,7 @@ var SLOT_CLOSE = '@@';
   }
 })();
 
-/* Model output is untrusted. A tapped link must never navigate this page,
-   which would replace the whole transcript, so every link tap is swallowed. */
+/* Model output is untrusted. A tapped link must never navigate this page. */
 document.addEventListener('click', function(e){
   var n = e.target;
   while (n && n !== document) {
@@ -81,7 +120,15 @@ function copy(t){
 }
 
 function escapeHtml(s){
-  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
+                  .replace(/"/g,'&quot;');
+}
+
+/* Reasoning blocks: <think>...</think> and Gemma-style <|channel>thought ... <channel|>. */
+var THINK_RE = /<think>([\s\S]*?)(<\/think>|$)|<\|channel>\s*thought\s*([\s\S]*?)(<channel\|>|$)/g;
+
+function stripThinking(md){
+  return String(md == null ? '' : md).replace(THINK_RE, '').replace(/^\s+/, '');
 }
 
 /* --------------------------------------------------------------- maths ---- */
@@ -103,6 +150,11 @@ function mathHtml(tex, display){
 function slotHtml(slot){
   if (slot.kind === 'pending') return '<span class="pending">\u2026</span>';
   if (slot.kind === 'code') return escapeHtml(slot.raw);
+  if (slot.kind === 'think') {
+    var label = slot.open ? 'Thinking\u2026' : 'Thought process';
+    return '<details class="think"' + (slot.open ? ' open' : '') + '><summary>' + label +
+           '</summary><div class="thinkbody">' + escapeHtml(slot.text.trim()) + '</div></details>';
+  }
   var tex = slot.tex;
   var body = mathHtml(tex, slot.display);
   var enc = encodeURIComponent(tex);
@@ -113,57 +165,77 @@ function slotHtml(slot){
   return '<span class="mathinline" data-tex="' + enc + '">' + body + '</span>';
 }
 
-/* Pulls every complete maths segment out of the markdown, newest syntax first. */
-function extractMath(s, put){
-  s = s.replace(/\$\$([\s\S]+?)\$\$/g, function(m, tex){
-    return put({kind:'math', tex:tex, display:true});
-  });
-  s = s.replace(/\\\[([\s\S]+?)\\\]/g, function(m, tex){
-    return put({kind:'math', tex:tex, display:true});
-  });
+/* Pulls every complete maths segment out of the markdown. */
+function extractMath(s, put, unslot){
+  function m(tex, display, src){ return put({kind:'math', tex:unslot(tex), display:display, src:src}); }
+  s = s.replace(/\$\$([\s\S]+?)\$\$/g, function(all, tex){ return m(tex, true, all); });
+  s = s.replace(/\\\[([\s\S]+?)\\\]/g, function(all, tex){ return m(tex, true, all); });
   s = s.replace(/\\begin\{(align\*?|aligned|alignat\*?|cases|equation\*?|gather\*?|split|array|[bBpvV]?matrix|smallmatrix)\}([\s\S]+?)\\end\{\1\}/g,
-    function(m){ return put({kind:'math', tex:m, display:true}); });
-  s = s.replace(/\\\(([\s\S]+?)\\\)/g, function(m, tex){
-    return put({kind:'math', tex:tex, display:false});
-  });
-  /* Inline $...$: no lookbehind, so it also works on older WebView builds.
-     A trailing digit is excluded so prices such as $5 and $9 are left alone. */
-  s = s.replace(/(^|[^\\$])\$(?!\s)((?:\\.|[^$\\\n])+?)\$(?!\d)/g, function(m, pre, tex){
-    return pre + put({kind:'math', tex:tex, display:false});
+    function(all){ return m(all, true, all); });
+  s = s.replace(/\\\(([\s\S]+?)\\\)/g, function(all, tex){ return m(tex, false, all); });
+  /* Inline $...$: cannot cross a line, another $, or a slot. A trailing digit
+     is excluded so prices such as $5 and $9 stay text. */
+  s = s.replace(/(^|[^\\$])\$(?!\s)((?:\\.|[^$\\\n\uE000\uE001])+?)\$(?!\d)/g, function(all, pre, tex){
+    return pre + m(tex, false, all.slice(pre.length));
   });
   return s;
 }
 
-/* While tokens are still arriving, anything after an unclosed opener is held
-   back, so a half-written equation is never shown as raw source. */
+/* While streaming, anything after an unclosed maths opener is held back. */
 function holdIncomplete(s, put){
-  var m = s.match(/\$\$|\\\[|\\\(|\\begin\{[a-zA-Z*]+\}|\$/);
-  if (!m) return s;
-  return s.slice(0, m.index) + put({kind:'pending'});
+  var mm = s.match(/\$\$|\\\[|\\\(|\\begin\{[a-zA-Z*]+\}|\$/);
+  if (!mm) return s;
+  return s.slice(0, mm.index) + put({kind:'pending'});
+}
+
+/* CommonMark rejects "**Step 1:**Next". Small models write that constantly, so
+   leftover **pairs outside code become bold after markdown has run. */
+function fixLeftoverEmphasis(html){
+  return html.split(/(<pre[\s\S]*?<\/pre>|<code[\s\S]*?<\/code>)/).map(function(part, i){
+    if (i % 2) return part;
+    return part.replace(/\*\*(?=\S)([^*<>\n]+?)\*\*/g, '<strong>$1</strong>');
+  }).join('');
 }
 
 /* ------------------------------------------------------------- pipeline ---- */
 
 function toHtml(md, streaming){
   var slots = [];
-  function put(o){ slots.push(o); return SLOT_OPEN + (slots.length - 1) + SLOT_CLOSE; }
+  function put(o){ slots.push(o); return SO + (slots.length - 1) + SC; }
+  function unslot(t){
+    return String(t).replace(SLOT_RE, function(all, i){
+      var sl = slots[+i];
+      if (!sl) return '';
+      if (sl.kind === 'code') return sl.raw;
+      if (sl.kind === 'math') return sl.src;
+      return '';
+    });
+  }
 
   var s = String(md == null ? '' : md);
 
-  /* Code first: maths inside code must never be parsed as maths. */
-  s = s.replace(/```[\s\S]*?```/g, function(m){ return put({kind:'code', raw:m}); });
-  if (streaming) {
-    s = s.replace(/```[\s\S]*$/, function(m){ return put({kind:'code', raw:m + '\n```'}); });
-  }
-  s = s.replace(/`[^`\n]+`/g, function(m){ return put({kind:'code', raw:m}); });
+  /* Reasoning first, so its text is never parsed as markdown or maths. */
+  s = s.replace(THINK_RE, function(all, a, aEnd, b, bEnd){
+    var text = a != null ? a : (b || '');
+    var closed = a != null ? !!aEnd : !!bEnd;
+    if (!text.trim() && closed) return '';
+    return '\n\n' + put({kind:'think', text:text, open:!closed}) + '\n\n';
+  });
 
-  s = extractMath(s, put);
+  /* Code next: maths inside code must never be parsed as maths. */
+  s = s.replace(/```[\s\S]*?```/g, function(all){ return put({kind:'code', raw:all}); });
+  if (streaming) {
+    s = s.replace(/```[\s\S]*$/, function(all){ return put({kind:'code', raw:all + '\n```'}); });
+  }
+  s = s.replace(/`[^`\n]+`/g, function(all){ return put({kind:'code', raw:all}); });
+
+  s = extractMath(s, put, unslot);
   if (streaming) s = holdIncomplete(s, put);
 
   /* Code goes back in before markdown runs, so fences render as real blocks. */
-  s = s.replace(/@@LM(\d+)@@/g, function(m, i){
-    var slot = slots[+i];
-    return slot && slot.kind === 'code' ? slot.raw : m;
+  s = s.replace(SLOT_RE, function(all, i){
+    var sl = slots[+i];
+    return sl && sl.kind === 'code' ? sl.raw : all;
   });
 
   var html;
@@ -175,17 +247,19 @@ function toHtml(md, streaming){
     html = '<p>' + escapeHtml(s) + '</p>';
   }
 
-  /* Model output is sanitised; KaTeX output is generated locally and injected
-     afterwards so the sanitiser cannot strip its markup. */
+  html = fixLeftoverEmphasis(html);
+
+  /* Model output is sanitised; KaTeX and panel markup are generated locally and
+     injected afterwards so the sanitiser cannot strip them. */
   if (typeof DOMPurify !== 'undefined') html = DOMPurify.sanitize(html);
 
-  html = html.replace(/<p>\s*@@LM(\d+)@@\s*<\/p>/g, function(m, i){
-    var slot = slots[+i];
-    return slot ? slotHtml(slot) : m;
+  html = html.replace(SLOT_PARA_RE, function(all, i){
+    var sl = slots[+i];
+    return sl ? slotHtml(sl) : '';
   });
-  html = html.replace(/@@LM(\d+)@@/g, function(m, i){
-    var slot = slots[+i];
-    return slot ? slotHtml(slot) : m;
+  html = html.replace(SLOT_RE, function(all, i){
+    var sl = slots[+i];
+    return sl ? slotHtml(sl) : '';
   });
 
   html = html.replace(/<table>/g, '<div class="tablewrap"><table>')
@@ -197,16 +271,9 @@ function toHtml(md, streaming){
 
 function wire(el){
   var i, n;
-  var tex = el.querySelectorAll('.texbtn');
+  var tex = el.querySelectorAll('.texbtn, .mathinline');
   for (i = 0; i < tex.length; i++) {
     n = tex[i];
-    if (n.dataset.wired) continue;
-    n.dataset.wired = '1';
-    n.onclick = (function(node){ return function(){ copy(decodeURIComponent(node.dataset.tex)); }; })(n);
-  }
-  var inline = el.querySelectorAll('.mathinline');
-  for (i = 0; i < inline.length; i++) {
-    n = inline[i];
     if (n.dataset.wired) continue;
     n.dataset.wired = '1';
     n.onclick = (function(node){ return function(){ copy(decodeURIComponent(node.dataset.tex)); }; })(n);
@@ -219,7 +286,7 @@ function wire(el){
     var btn = document.createElement('button');
     btn.className = 'cbtn';
     btn.textContent = 'Copy code';
-    btn.style.cssText = 'position:absolute;top:7px;right:7px';
+    btn.style.cssText = 'position:absolute;top:6px;right:6px';
     btn.onclick = (function(pre){
       return function(){
         var c = pre.querySelector('code');
@@ -230,7 +297,13 @@ function wire(el){
   }
 }
 
+var THINKING_LIVE = '<div class="thinking-live"><span class="dots"><span></span><span></span><span></span></span>Thinking</div>';
+
 function fill(body, md, streaming){
+  if (streaming && !String(md == null ? '' : md).trim()) {
+    body.innerHTML = THINKING_LIVE;
+    return;
+  }
   body.innerHTML = toHtml(md, streaming);
   wire(body);
 }
@@ -247,12 +320,13 @@ function addMessage(role, md){
   var div = document.createElement('div');
   div.className = 'msg ' + role;
   div.innerHTML =
-    '<div class="role">' + (role === 'user' ? 'You' : 'Local model') + '</div>' +
-    '<div class="copybar"><button class="cbtn" data-copy="' + idx + '">Copy</button></div>' +
-    '<div class="body"></div>';
+    '<div class="role">' + (role === 'user' ? 'You' : 'LocalMind') + '</div>' +
+    '<div class="body"></div>' +
+    '<div class="copybar"><button class="cbtn" data-copy="' + idx + '">Copy</button></div>';
   var cb = div.querySelector('[data-copy]');
-  cb.onclick = function(){ copy(sources[idx]); };
-  fill(div.querySelector('.body'), md, false);
+  cb.onclick = function(){ copy(stripThinking(sources[idx])); };
+  /* An empty assistant turn is the one about to stream: show Thinking. */
+  fill(div.querySelector('.body'), md, role !== 'user' && !String(md == null ? '' : md).trim());
   chat.appendChild(div);
   window.scrollTo(0, document.body.scrollHeight);
 }
@@ -278,6 +352,7 @@ function updateLast(md){
 function finishLast(){
   var idx = sources.length - 1;
   if (idx < 0) return;
+  if (pendingFrame) { cancelAnimationFrame(pendingFrame); pendingFrame = null; }
   var nodes = chat.querySelectorAll('.msg');
   if (!nodes.length) return;
   fill(nodes[nodes.length - 1].querySelector('.body'), sources[idx], false);
@@ -286,11 +361,15 @@ function finishLast(){
 
 function scrollToEnd(){ window.scrollTo(0, document.body.scrollHeight); }
 
-/* Renders a fixed sample so maths support can be checked without a model. */
+/* Renders a fixed sample so maths support can be checked without a model.
+   It deliberately includes the two cases that used to break: a stray $ near a
+   display equation, and **bold:** glued to the next word. */
 function selfTest(){
   addMessage('assistant',
-    'Inline $E=mc^2$ and a fraction $\\frac{1}{2}$.\n\n' +
+    '<think>Checking the renderer.</think>' +
+    '**Detailed Derivation:**Inline $E=mc^2$ and a fraction $\\frac{1}{2}$.\n\n' +
     'Display:\n\n$$x=\\frac{-b\\pm\\sqrt{b^2-4ac}}{2a}$$\n\n' +
+    'Stray dollar near maths: costs $3 then $$13^2 \\equiv 16 \\pmod{17}$$ done.\n\n' +
     'Bracket form:\n\n\\[\\int_0^1 x^2\\,dx=\\frac{1}{3}\\]\n\n' +
     'Cases:\n\n$$\\begin{cases} x & x\\ge 0 \\\\ -x & x<0 \\end{cases}$$\n\n' +
     'Code must stay literal:\n\n```python\nprint("$x^2$ stays text")\n```\n\n' +

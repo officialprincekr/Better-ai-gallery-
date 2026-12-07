@@ -1,7 +1,8 @@
 name: Branch APK
 
-# Builds the same CPU and GPU APKs as Android CI, but for fix/** branches,
-# so a change is compiled and downloadable before it reaches main.
+# Builds one installable APK for fix/** branches. The APK contains the CPU path
+# and the Vulkan backend, but GPU/CPU+GPU are enabled only when the phone's real
+# driver is compatible. Unsupported phones stay on CPU instead of crashing.
 on:
   push:
     branches: ["fix/**"]
@@ -14,95 +15,13 @@ concurrency:
 env:
   LLAMA_TAG: v1.1.1
   NDK_VERSION: 27.2.12479018
-  # Vulkan-Headers and SPIRV-Headers from the same SDK release, so their
-  # definitions agree. v1.3.275 predates structs the v1.1.1 backend uses.
   VK_SDK_TAG: vulkan-sdk-1.4.335.0
 
 jobs:
-  cpu:
-    name: CPU APK
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
-
-      - name: Install Android SDK components
-        run: |
-          set -eu
-          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
-          SDKM="$SDK/cmdline-tools/latest/bin/sdkmanager"
-          [ -x "$SDKM" ] || SDKM="$(find "$SDK/cmdline-tools" -path '*/bin/sdkmanager' | head -1)"
-          yes | "$SDKM" --licenses > /dev/null 2>&1 || true
-          "$SDKM" --install "platforms;android-35" "build-tools;35.0.0" \
-                            "ndk;${NDK_VERSION}" "cmake;3.22.1" > /tmp/sdkmanager.log 2>&1
-          echo "sdk.dir=$SDK" > local.properties
-          echo "ANDROID_NDK_HOME=$SDK/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
-
-      - name: Fetch pinned llama.cpp
-        run: bash scripts/fetch_llama_cpp.sh
-
-      - name: Bundle offline chat assets
-        run: bash scripts/fetch_web_assets.sh
-
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: "8.9"
-
-      - name: Build CPU APK
-        run: |
-          set -o pipefail
-          gradle :app:assembleDebug --no-daemon --stacktrace -PenableVulkan=false 2>&1 | tee /tmp/build.log
-
-      - name: Expose exact build failure
-        if: failure()
-        run: |
-          echo "## First build errors" >> "$GITHUB_STEP_SUMMARY"
-          grep -nE "CMake Error|ninja: error|undefined reference|error:|e: |FAILURE|What went wrong" /tmp/build.log | head -60 | tee /tmp/errors.log || true
-          sed 's/%/%25/g; s/\r/%0D/g' /tmp/errors.log | while IFS= read -r line; do
-            echo "::error title=LocalMind build failure::$line"
-            printf '%s\n' "$line" >> "$GITHUB_STEP_SUMMARY"
-          done
-          echo "## Last 100 build-log lines" >> "$GITHUB_STEP_SUMMARY"
-          echo '```text' >> "$GITHUB_STEP_SUMMARY"
-          tail -100 /tmp/build.log >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload build diagnostics
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: localmind-cpu-build-log
-          path: /tmp/build.log
-          if-no-files-found: error
-
-      - name: Stage APK
-        if: always()
-        run: |
-          mkdir -p out
-          cp app/build/outputs/apk/debug/*.apk out/LocalMind-CPU.apk 2>/dev/null || true
-          ls -la out
-
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: localmind-cpu-apk
-          path: out/*.apk
-          if-no-files-found: warn
-
-      - name: Verify APK contents
-        continue-on-error: true
-        run: bash scripts/verify_apk.sh out/LocalMind-CPU.apk arm64-v8a x86_64
-
-  gpu:
-    name: GPU (Vulkan) APK
+  universal:
+    name: Universal APK (CPU + safe GPU)
     runs-on: ubuntu-latest
     timeout-minutes: 150
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
 
@@ -123,8 +42,6 @@ jobs:
           echo "sdk.dir=$SDK" > local.properties
           echo "ANDROID_NDK_HOME=$SDK/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
           echo "GLSLC=$SDK/ndk/${NDK_VERSION}/shader-tools/linux-x86_64/glslc" >> "$GITHUB_ENV"
-          # vkGetPhysicalDeviceFeatures2 is Vulkan 1.1 core and first appears
-          # in Android's API-29 loader stub. The GPU variant has minSdk 29.
           echo "VULKAN_LIB=$SDK/ndk/${NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/29/libvulkan.so" >> "$GITHUB_ENV"
 
       - name: Fetch pinned llama.cpp
@@ -141,8 +58,6 @@ jobs:
           "$GLSLC" --version | head -2
           echo "Vulkan loader stub: $VULKAN_LIB"
           git clone --depth 1 --branch "$VK_SDK_TAG" https://github.com/KhronosGroup/Vulkan-Headers /tmp/vkh
-          # ggml-vulkan v1.1.1: find_package(SPIRV-Headers CONFIG REQUIRED).
-          # Header-only; install it so a SPIRV-HeadersConfig.cmake exists.
           git clone --depth 1 --branch "$VK_SDK_TAG" https://github.com/KhronosGroup/SPIRV-Headers /tmp/spirv-src
           cmake -S /tmp/spirv-src -B /tmp/spirv-build \
                 -DCMAKE_INSTALL_PREFIX=/tmp/spirv-install \
@@ -157,10 +72,11 @@ jobs:
         with:
           gradle-version: "8.9"
 
-      - name: Build GPU APK
+      - name: Build universal APK
         run: |
           set -o pipefail
-          gradle :app:assembleDebug --no-daemon --stacktrace -PenableVulkan=true \
+          gradle :app:assembleDebug --no-daemon --stacktrace \
+            -PenableVulkan=true -Pabis=arm64-v8a \
             -PvulkanGlslc="$GLSLC" -PvulkanIncludeDir=/tmp/vkh/include \
             -PvulkanSpirvDir="$SPIRV_DIR" -PvulkanLibrary="$VULKAN_LIB" \
             2>&1 | tee /tmp/build.log
@@ -169,21 +85,21 @@ jobs:
         if: failure()
         run: |
           echo "## First build errors" >> "$GITHUB_STEP_SUMMARY"
-          grep -nE "CMake Error|ninja: error|undefined reference|error:|e: |FAILURE|What went wrong" /tmp/build.log | head -60 | tee /tmp/errors.log || true
+          grep -nE "CMake Error|ninja: error|undefined reference|error:|e: |FAILURE|What went wrong" /tmp/build.log | head -80 | tee /tmp/errors.log || true
           sed 's/%/%25/g; s/\r/%0D/g' /tmp/errors.log | while IFS= read -r line; do
             echo "::error title=LocalMind build failure::$line"
             printf '%s\n' "$line" >> "$GITHUB_STEP_SUMMARY"
           done
-          echo "## Last 100 build-log lines" >> "$GITHUB_STEP_SUMMARY"
+          echo "## Last 120 build-log lines" >> "$GITHUB_STEP_SUMMARY"
           echo '```text' >> "$GITHUB_STEP_SUMMARY"
-          tail -100 /tmp/build.log >> "$GITHUB_STEP_SUMMARY"
+          tail -120 /tmp/build.log >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload build diagnostics
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: localmind-gpu-build-log
+          name: localmind-build-log
           path: /tmp/build.log
           if-no-files-found: error
 
@@ -191,12 +107,17 @@ jobs:
         if: always()
         run: |
           mkdir -p out
-          cp app/build/outputs/apk/debug/*.apk out/LocalMind-GPU.apk 2>/dev/null || true
+          cp app/build/outputs/apk/debug/*.apk out/LocalMind-Universal.apk 2>/dev/null || true
+          (cd out && sha256sum *.apk > SHA256SUMS.txt) 2>/dev/null || true
           ls -la out
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: localmind-gpu-apk
-          path: out/*.apk
+          name: localmind-universal-apk
+          path: out/*
           if-no-files-found: warn
+
+      - name: Verify APK contents
+        continue-on-error: true
+        run: bash scripts/verify_apk.sh out/LocalMind-Universal.apk arm64-v8a

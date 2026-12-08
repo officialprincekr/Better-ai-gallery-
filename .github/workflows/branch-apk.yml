@@ -81,6 +81,35 @@ jobs:
             -PvulkanSpirvDir="$SPIRV_DIR" -PvulkanLibrary="$VULKAN_LIB" \
             2>&1 | tee /tmp/build.log
 
+      - name: Re-sign with stable keystore
+        if: success()
+        env:
+          KS_B64:   ${{ secrets.KEYSTORE_BASE64 }}
+          KS_PASS:  ${{ secrets.KEYSTORE_PASSWORD }}
+          KS_ALIAS: ${{ secrets.KEYSTORE_ALIAS }}
+          KEY_PASS: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -z "$KS_B64" ]; then
+            echo "::warning::KEYSTORE_BASE64 secret not set. APK uses a fresh debug key every build — uninstall required before each update. Run the 'Generate Signing Keystore' workflow once and add the four secrets to fix this permanently."
+            exit 0
+          fi
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          ZIPALIGN="$SDK/build-tools/35.0.0/zipalign"
+          APKSIGNER="$SDK/build-tools/35.0.0/apksigner"
+          APK=$(ls app/build/outputs/apk/debug/*.apk | head -1)
+          echo "$KS_B64" | base64 -d > /tmp/lm.keystore
+          "$ZIPALIGN" -f -p 4 "$APK" /tmp/aligned.apk
+          "$APKSIGNER" sign \
+            --ks /tmp/lm.keystore \
+            --ks-pass "pass:${KS_PASS:-LocalMind2024!}" \
+            --ks-key-alias "${KS_ALIAS:-localmind}" \
+            --key-pass "pass:${KEY_PASS:-LocalMind2024!}" \
+            --out /tmp/signed.apk \
+            /tmp/aligned.apk
+          cp /tmp/signed.apk "$APK"
+          rm -f /tmp/lm.keystore /tmp/aligned.apk
+          echo "APK re-signed with stable keystore. Updates will install without uninstalling."
+
       - name: Expose exact build failure
         if: failure()
         run: |

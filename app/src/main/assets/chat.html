@@ -40,6 +40,11 @@ table{border-collapse:collapse;width:100%}th,td{border-bottom:1px solid var(--li
 .pending{color:var(--muted);letter-spacing:.18em}
 .working{display:flex;align-items:center;gap:9px;color:#c7c1d0;font-size:14px;padding:4px 0 8px}.working-dot{width:8px;height:8px;border-radius:50%;background:var(--accent);box-shadow:0 0 0 0 rgba(167,139,250,.5);animation:pulse 1.25s infinite}.streaming-state{display:flex;align-items:center;gap:7px;color:var(--muted);font-size:12px;margin-top:10px}.streaming-state:before{content:'';width:6px;height:6px;border-radius:50%;background:var(--accent);animation:blink 1s infinite}
 @keyframes pulse{0%{box-shadow:0 0 0 0 rgba(167,139,250,.45)}70%{box-shadow:0 0 0 8px rgba(167,139,250,0)}100%{box-shadow:0 0 0 0 rgba(167,139,250,0)}}@keyframes blink{0%,100%{opacity:.35}50%{opacity:1}}
+/* Paste-ready output cards: a contained block with its own copy affordance. */
+.outcard{background:#0f0e14;border:1px solid #3a3448;border-radius:12px;margin:.75em 0;overflow:hidden}
+.outcard-head{display:flex;align-items:center;justify-content:space-between;padding:6px 10px 5px;border-bottom:1px solid #2a2635;background:#17141f}
+.outcard-label{font-size:10px;letter-spacing:.12em;color:#9b8fc0;text-transform:uppercase;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+.outcard-body{padding:12px 14px;white-space:pre-wrap;font-size:15px;line-height:1.6;color:var(--text);user-select:text;-webkit-user-select:text}
 .empty{color:#8f8a99;text-align:center;margin:28vh auto 0;max-width:290px;font-size:14px;line-height:1.7}.empty strong{color:#ddd8e5;font-weight:600}a{color:#bca7ff}
 </style></head><body>
 <div id="banner" class="banner" style="display:none"></div>
@@ -57,6 +62,24 @@ var ICON_DONE='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke
 /* Raw-markdown copy: angle brackets, distinct from the clean clipboard. */
 var ICON_RAW='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="8 7 3 12 8 17"></polyline><polyline points="16 7 21 12 16 17"></polyline></svg>';
 
+/*
+ * Language tags that mean "this is paste-ready text, not code".
+ * Everything else stays as a code block with the existing copy button.
+ */
+var PASTE_TAGS={
+  whatsapp:1,caption:1,email:1,reply:1,text:1,prompt:1,
+  sms:1,message:1,dm:1,post:1,tweet:1,subject:1,
+  note:1,bio:1,ad:1,headline:1,tagline:1,cta:1
+};
+
+/* Human-readable label for each paste tag, shown in the card header. */
+var TAG_LABEL={
+  whatsapp:'WhatsApp',caption:'Caption',email:'Email',reply:'Reply',
+  text:'Text',prompt:'Prompt',sms:'SMS',message:'Message',dm:'DM',
+  post:'Post',tweet:'Post',subject:'Subject line',note:'Note',
+  bio:'Bio',ad:'Ad copy',headline:'Headline',tagline:'Tagline',cta:'CTA'
+};
+
 (function boot(){
   var missing=[];
   if(typeof katex==='undefined'||!katex.renderToString)missing.push('KaTeX');
@@ -73,6 +96,11 @@ function mathHtml(tex,display){try{return katex.renderToString(tex,{displayMode:
 function slotHtml(slot){
   if(slot.kind==='pending')return '<span class="pending">\u2026</span>';
   if(slot.kind==='code')return escapeHtml(slot.raw);
+  if(slot.kind==='outcard'){
+    /* Rendered after Markdown pass; returned as a placeholder here and
+       expanded by wireOutcards() so the copy button can reference the text. */
+    return '<div class="outcard" data-outidx="'+slot.idx+'"></div>';
+  }
   var tex=slot.tex,body=mathHtml(tex,slot.display),enc=encodeURIComponent(tex);
   if(slot.display)return '<div class="mathblock"><div class="mathscroll">'+body+'</div><button class="texbtn" aria-label="Copy LaTeX" data-tex="'+enc+'">'+ICON_COPY+'</button></div>';
   return '<span class="mathinline" data-tex="'+enc+'">'+body+'</span>';
@@ -95,21 +123,75 @@ function balanceEmphasis(s){
 function replaceSlots(html,slots){
   return html.replace(SLOT_RE,function(m,i){var slot=slots[+i];return slot?slotHtml(slot):''});
 }
+
+/* After the DOM is built, fill every outcard placeholder. */
+function wireOutcards(el,outcards){
+  var cards=el.querySelectorAll('.outcard[data-outidx]');
+  for(var i=0;i<cards.length;i++){
+    var card=cards[i];
+    var idx=parseInt(card.getAttribute('data-outidx'),10);
+    var info=outcards[idx];if(!info)continue;
+    card.removeAttribute('data-outidx');
+    var label=TAG_LABEL[info.tag]||info.tag;
+    var btn=document.createElement('button');
+    btn.className='cbtn';btn.setAttribute('aria-label','Copy '+label);
+    btn.innerHTML=ICON_COPY;
+    var text=info.text; // close over text for this card
+    (function(b,t){b.onclick=function(){copy(t,b)}})(btn,text);
+    var head=document.createElement('div');
+    head.className='outcard-head';
+    var lbl=document.createElement('span');lbl.className='outcard-label';lbl.textContent=label;
+    head.appendChild(lbl);head.appendChild(btn);
+    var body=document.createElement('div');
+    body.className='outcard-body';body.textContent=text;
+    card.appendChild(head);card.appendChild(body);
+  }
+}
+
 function toHtml(md,streaming){
-  var slots=[];function put(o){slots.push(o);return SLOT_OPEN+(slots.length-1)+SLOT_CLOSE}
+  var slots=[];var outcards=[];
+  function put(o){slots.push(o);return SLOT_OPEN+(slots.length-1)+SLOT_CLOSE}
   var s=String(md==null?'':md);
-  s=s.replace(/```[\s\S]*?```/g,function(m){return put({kind:'code',raw:m})});
+
+  /* 1. Slot out fenced blocks first.
+        Paste-ready tags become outcard slots; everything else stays as code. */
+  s=s.replace(/```([a-zA-Z0-9_-]*)\n?([\s\S]*?)```/g,function(m,lang,content){
+    var tag=lang.trim().toLowerCase();
+    if(tag&&PASTE_TAGS[tag]){
+      var idx=outcards.length;
+      outcards.push({tag:tag,text:content.replace(/\n$/,'')});
+      return put({kind:'outcard',idx:idx});
+    }
+    return put({kind:'code',raw:m});
+  });
+
+  /* 2. Slot out incomplete fenced blocks during streaming. */
   if(streaming)s=s.replace(/```[\s\S]*$/,function(m){return put({kind:'code',raw:m+'\n```'})});
+
+  /* 3. Inline code. */
   s=s.replace(/`[^`\n]+`/g,function(m){return put({kind:'code',raw:m})});
+
+  /* 4. Math. */
   s=extractMath(s,put);if(streaming)s=holdIncomplete(s,put);
+
+  /* 5. Balance emphasis on finished replies. */
   if(!streaming)s=balanceEmphasis(s);
-  s=s.replace(SLOT_RE,function(m,i){var slot=slots[+i];return slot&&slot.kind==='code'?slot.raw:m});
+
+  /* 6. Restore code slots so marked sees literal code text. */
+  s=s.replace(SLOT_RE,function(m,i){var slot=slots[+i];return slot&&(slot.kind==='code')?slot.raw:m});
+
+  /* 7. Markdown pass. */
   var html;try{html=(typeof marked!=='undefined')?marked.parse(s,{gfm:true,breaks:true}):'<p>'+escapeHtml(s)+'</p>'}catch(e){html='<p>'+escapeHtml(s)+'</p>'}
   if(typeof DOMPurify!=='undefined')html=DOMPurify.sanitize(html);
+
+  /* 8. Expand block-level math and outcard slots that wrapped in <p>. */
   html=html.replace(new RegExp('<p>\\s*'+SLOT_OPEN+'(\\d+)'+SLOT_CLOSE+'\\s*</p>','g'),function(m,i){var slot=slots[+i];return slot?slotHtml(slot):''});
+
+  /* 9. Expand remaining inline slots. */
   html=replaceSlots(html,slots);
+
   html=html.replace(/<table>/g,'<div class="tablewrap"><table>').replace(/<\/table>/g,'</table></div>');
-  return html;
+  return {html:html,outcards:outcards};
 }
 /* Human-readable plain text for pasting into WhatsApp and other chat apps:
    strips Markdown markers and math delimiters, keeps the words and code. */
@@ -128,15 +210,18 @@ function plainText(md){
   s=s.replace(/^(\s*)[-*+]\s+/gm,'$1\u2022 ');
   return s.replace(/[ \t]+$/gm,'').trim();
 }
-function wire(el){
+function wire(el,outcards){
   var i,n,tex=el.querySelectorAll('.texbtn');for(i=0;i<tex.length;i++){n=tex[i];if(n.dataset.wired)continue;n.dataset.wired='1';n.onclick=(function(node){return function(){copy(decodeURIComponent(node.dataset.tex),node)}})(n)}
   var inline=el.querySelectorAll('.mathinline');for(i=0;i<inline.length;i++){n=inline[i];if(n.dataset.wired)continue;n.dataset.wired='1';n.onclick=(function(node){return function(){copy(decodeURIComponent(node.dataset.tex))}})(n)}
   var pres=el.querySelectorAll('pre');for(i=0;i<pres.length;i++){n=pres[i];if(n.dataset.wired)continue;n.dataset.wired='1';var btn=document.createElement('button');btn.className='cbtn';btn.setAttribute('aria-label','Copy code');btn.innerHTML=ICON_COPY;btn.style.cssText='position:absolute;top:6px;right:6px';btn.onclick=(function(pre,b){return function(){var c=pre.querySelector('code');copy(c?c.innerText:pre.innerText,b)}})(n,btn);n.appendChild(btn)}
+  if(outcards&&outcards.length)wireOutcards(el,outcards);
 }
 function fill(body,md,streaming){
   var raw=String(md==null?'':md);
-  if(streaming&&!raw.trim()){body.innerHTML='<div class="working"><span class="working-dot"></span><span>Thinking locally…</span></div>';return}
-  body.innerHTML=toHtml(raw,streaming)+(streaming?'<div class="streaming-state">Generating locally</div>':'');wire(body);
+  if(streaming&&!raw.trim()){body.innerHTML='<div class="working"><span class="working-dot"></span><span>Thinking locally\u2026</span></div>';return}
+  var result=toHtml(raw,streaming);
+  body.innerHTML=result.html+(streaming?'<div class="streaming-state">Generating locally</div>':'');
+  wire(body,result.outcards);
 }
 function atBottom(){return(window.innerHeight+window.pageYOffset)>=(document.body.scrollHeight-96)}
 function addMessage(role,md){
@@ -154,5 +239,5 @@ function updateLast(md){
 }
 function finishLast(){var idx=sources.length-1;if(idx<0)return;var nodes=chat.querySelectorAll('.msg');if(!nodes.length)return;fill(nodes[nodes.length-1].querySelector('.body'),sources[idx],false);window.scrollTo(0,document.body.scrollHeight)}
 function scrollToEnd(){window.scrollTo(0,document.body.scrollHeight)}
-function selfTest(){addMessage('assistant','Inline $E=mc^2$ and a fraction $\\frac{1}{2}$.\n\nDisplay:\n\n$$x=\\frac{-b\\pm\\sqrt{b^2-4ac}}{2a}$$\n\nBracket form:\n\n\\[\\int_0^1 x^2\\,dx=\\frac{1}{3}\\]\n\nCases:\n\n$$\\begin{cases} x & x\\ge 0 \\\\ -x & x<0 \\end{cases}$$\n\nCode must stay literal:\n\n```python\nprint("$x^2$ stays text")\n```\n\nA price such as $5 is not maths.\n\nDangling marker test: **this bold never closes')}
+function selfTest(){addMessage('assistant','Inline $E=mc^2$ and a fraction $\\frac{1}{2}$.\n\nDisplay:\n\n$$x=\\frac{-b\\pm\\sqrt{b^2-4ac}}{2a}$$\n\nBracket form:\n\n\\[\\int_0^1 x^2\\,dx=\\frac{1}{3}\\]\n\nCases:\n\n$$\\begin{cases} x & x\\ge 0 \\\\ -x & x<0 \\end{cases}$$\n\nCode must stay literal:\n\n```python\nprint("$x^2$ stays text")\n```\n\nOutput card test:\n\n```whatsapp\nHey! Just wanted to follow up on our conversation. Let me know if you need anything.\n```\n\nA price such as $5 is not maths.\n\nDangling marker test: **this bold never closes')}
 </script></body></html>

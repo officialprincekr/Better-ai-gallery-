@@ -44,52 +44,54 @@ import com.localmind.app.engine.Accelerator
 import com.localmind.app.engine.LlamaEngine
 import com.localmind.app.engine.LoadResult
 import com.localmind.app.engine.ModelStore
-import com.localmind.app.engine.Turn
-import com.localmind.app.history.ChatMessage
-import com.localmind.app.history.ChatRepository
-import com.localmind.app.history.ChatSession
-import com.localmind.app.privacy.IncognitoSession
-import com.localmind.app.settings.GenerationSettingsStore
-import com.localmind.app.workspace.Workspace
-import kotlinx.coroutines.Dispatchers
+import com.localmind.app.features.history.ChatRepository
+import com.localmind.app.features.history.HistorySheet
+import com.localmind.app.features.incognito.IncognitoSession
+import com.localmind.app.features.settings.GenerationSettingsStore
+import com.localmind.app.features.settings.SettingsSheet
+import com.localmind.app.features.workspace.Workspace
+import com.localmind.app.model.ChatRecord
+import com.localmind.app.model.Turn
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
-import java.text.DateFormat
-import java.util.Date
 import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
-
-    private companion object {
-        const val PREFS = "localmind"
-
-        /**
-         * Path of the model currently being handed to llama.cpp. Present at
-         * startup means the previous attempt never returned, which on Android
-         * means the process was killed rather than that the load failed.
-         */
-        const val KEY_LOADING = "loading_path"
-
-        /** Mode of the load that was in flight, for the post-kill report. */
-        const val KEY_LOADING_MODE = "loading_mode"
-
-        // ggml-vulkan in the pinned llama.cpp v1.1.1 engine requires Vulkan
-        // 1.2: ggml_vk_instance_init() aborts the process below that, and a
-        // driver that reports less can fault inside its own 1.2 code paths.
-        const val MIN_VULKAN_VERSION = (1 shl 22) or (2 shl 12)
-
-        /**
-         * Advisory memory estimate only. GGUF weights are memory-mapped, so
-         * file size plus this overhead must never be used as a hard load gate.
-         */
-        fun overheadFor(modelBytes: Long): Long = (modelBytes / 10) + (256L shl 20)
+    companion object {
+        private const val PREFS = "localmind"
+        private const val KEY_MODEL = "model_path"
+        private const val KEY_CHAT_ID = "current_chat_id"
+        private const val KEY_LOADING = "loading_model_path"
+        private const val KEY_LOADING_MODE = "loading_model_mode"
+        private const val KEY_ENGINE_CRASH = "engine_crash_reason"
+        private const val MIN_VULKAN_VERSION = 1 shl 22 or 2 shl 12
     }
+
+    private lateinit var b: ActivityMainBinding
+    private val engine = LlamaEngine
+    private lateinit var store: ModelStore
+    private lateinit var settingsStore: GenerationSettingsStore
+    private lateinit var chats: ChatRepository
+    private val incognito = IncognitoSession()
+    private val prefs by lazy { getSharedPreferences(PREFS, Context.MODE_PRIVATE) }
+    private val history = mutableListOf<Turn>()
+    private val loadMutex = Mutex()
+    private var genJob: Job? = null
+    private var modelPath: String? = null
+    private var accelerator = Accelerator.CPU
+    private var rendererReady = false
+    private var diagnostics = ""
+    private var currentChatId = ""
+    private var currentChatTitle = "New chat"
+    private var currentWorkspace = Workspace.CHAT
+    private lateinit var gpuCapability: GpuCapability
 
     private data class GpuCapability(
         val available: Boolean,
@@ -97,35 +99,6 @@ class MainActivity : AppCompatActivity() {
         val reason: String,
     )
 
-    private lateinit var b: ActivityMainBinding
-    private val engine = LlamaEngine()
-    private lateinit var store: ModelStore
-    private lateinit var gpuCapability: GpuCapability
-    private val loadMutex = Mutex()
-
-    private val prefs by lazy { getSharedPreferences(PREFS, Context.MODE_PRIVATE) }
-
-    // Feature modules. Each owns one concern and can be replaced on its own.
-    private lateinit var settingsStore: GenerationSettingsStore
-    private lateinit var chats: ChatRepository
-    private val incognito = IncognitoSession()
-    private var workspace = Workspace.DEFAULT
-
-    private var modelPath: String? = null
-    private var accelerator = Accelerator.CPU
-    private var genJob: Job? = null
-    private var diagnostics = ""
-    private val history = mutableListOf<Turn>()
-
-    /** Identity of the chat being written to, so edits update rather than duplicate. */
-    private var currentChatId: String? = null
-    private var currentChatTitle: String = "New chat"
-
-    /** Turns replayed into the renderer once the page reports it is ready. */
-    private var pendingTranscript: List<Turn> = emptyList()
-    private var rendererReady = false
-
-    /** System bar and IME insets, kept apart so either can update alone. */
     private var barTop = 0
     private var barBottom = 0
     private var imeBottom = 0
@@ -213,327 +186,253 @@ class MainActivity : AppCompatActivity() {
             override fun onTextChanged(s: CharSequence?, a: Int, c: Int, d: Int) = Unit
         })
 
-        // Chats saved during this session must appear without reopening the app.
         b.drawerLayout.addDrawerListener(object : DrawerLayout.SimpleDrawerListener() {
-            override fun onDrawerOpened(drawerView: View) = refreshHistory()
+            override fun onDrawerOpened(drawerView: View) {
+                refreshHistory(b.etHistorySearch.text?.toString().orEmpty())
+            }
         })
 
-        setupWorkspaceChips()
-        refreshHistory()
+        b.workspaceGroup.setOnCheckedStateChangeListener { _, checked ->
+            val workspace = when (checked.firstOrNull()) {
+                R.id.chipImage -> Workspace.IMAGE
+                R.id.chipVideo -> Workspace.VIDEO
+                R.id.chipAudio -> Workspace.AUDIO
+                else -> Workspace.CHAT
+            }
+            if (workspace == Workspace.CHAT) {
+                currentWorkspace = workspace
+                closeDrawer()
+            } else {
+                // A text GGUF cannot generate media. Keep these destinations
+                // visible, but never imply the current engine can honour them.
+                alert(workspace.title, workspace.message)
+                b.chipChat.isChecked = true
+            }
+        }
 
-        // Back closes the drawer first; a second Back leaves the app as usual.
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (b.drawerLayout.isDrawerOpen(GravityCompat.START)) {
-                    b.drawerLayout.closeDrawer(GravityCompat.START)
-                } else {
-                    isEnabled = false
-                    onBackPressedDispatcher.onBackPressed()
+                when {
+                    b.drawerLayout.isDrawerOpen(GravityCompat.START) -> closeDrawer()
+                    else -> {
+                        isEnabled = false
+                        onBackPressedDispatcher.onBackPressed()
+                    }
                 }
             }
         })
     }
 
-    private fun openDrawer() {
-        refreshHistory()
-        b.drawerLayout.openDrawer(GravityCompat.START)
-    }
+    private fun openDrawer() = b.drawerLayout.openDrawer(GravityCompat.START)
+    private fun closeDrawer() = b.drawerLayout.closeDrawer(GravityCompat.START)
 
-    private fun closeDrawer() {
-        if (b.drawerLayout.isDrawerOpen(GravityCompat.START)) {
-            b.drawerLayout.closeDrawer(GravityCompat.START)
-        }
-    }
-
-    /**
-     * Rebuilds the drawer's chat list from the repository.
-     *
-     * The list is always derived from ChatRepository.search, so the search box
-     * and the list can never drift apart. Incognito turns were filtered out
-     * before they were saved, so nothing private can surface here.
-     */
-    private fun refreshHistory(query: String = b.etHistorySearch.text?.toString().orEmpty()) {
+    private fun refreshHistory(query: String = "") {
+        val records = chats.search(query)
         b.historyList.removeAllViews()
-        val sessions = chats.search(query)
-        if (sessions.isEmpty()) {
+        if (records.isEmpty()) {
             b.historyList.addView(TextView(this).apply {
-                text = if (query.isBlank()) {
-                    getString(R.string.no_saved_chats)
-                } else {
-                    "No chats match \"$query\""
-                }
+                text = if (query.isBlank()) getString(R.string.history_empty)
+                else getString(R.string.history_no_results)
                 setTextColor(ContextCompat.getColor(this@MainActivity, R.color.on_surface_variant))
                 textSize = 13f
                 setPadding(0, dp(14), 0, dp(14))
             })
             return
         }
-        val stamp = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT)
-        sessions.forEach { session -> b.historyList.addView(historyRow(session, stamp)) }
-    }
 
-    private fun historyRow(session: ChatSession, stamp: DateFormat): View {
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            isClickable = true
-            setPadding(dp(4), dp(10), dp(4), dp(10))
-            setOnClickListener {
-                closeDrawer()
-                openChat(session)
-            }
-            setOnLongClickListener {
-                confirmDeleteChat(session)
-                true
-            }
+        records.forEach { record ->
+            b.historyList.addView(TextView(this).apply {
+                text = record.title
+                maxLines = 2
+                isClickable = true
+                isFocusable = true
+                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.on_surface))
+                setBackgroundResource(android.R.drawable.list_selector_background)
+                setPadding(dp(4), dp(10), dp(4), dp(10))
+                setOnClickListener { openChat(record) }
+                setOnLongClickListener {
+                    confirmDelete(record)
+                    true
+                }
+            })
         }
-        row.addView(TextView(this).apply {
-            text = session.title
-            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.on_surface))
-            textSize = 15f
-            maxLines = 1
-        })
-        row.addView(TextView(this).apply {
-            text = "${session.messages.size} messages  ·  ${stamp.format(Date(session.updatedAt))}"
-            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.on_surface_variant))
-            textSize = 12f
-        })
-        return row
     }
 
-    private fun confirmDeleteChat(session: ChatSession) {
+    private fun openChat(record: ChatRecord) {
+        if (genJob?.isActive == true) {
+            toast(getString(R.string.still_answering))
+            return
+        }
+        currentChatId = record.id
+        currentChatTitle = record.title
+        prefs.edit().putString(KEY_CHAT_ID, record.id).apply()
+        history.clear()
+        history.addAll(record.turns)
+        replayTranscript()
+        closeDrawer()
+    }
+
+    private fun confirmDelete(record: ChatRecord) {
         AlertDialog.Builder(this)
-            .setTitle("Delete this chat?")
-            .setMessage("\"${session.title}\" will be removed from this device.")
-            .setPositiveButton("Delete") { _, _ ->
-                chats.delete(session.id)
-                // Deleting the open chat must not leave the screen writing back
-                // into a record that no longer exists.
-                if (currentChatId == session.id) currentChatId = null
-                refreshHistory()
+            .setTitle(R.string.delete_chat_title)
+            .setMessage(record.title)
+            .setPositiveButton(R.string.delete_chat) { _, _ ->
+                chats.delete(record.id)
+                if (record.id == currentChatId) startNewChat()
+                refreshHistory(b.etHistorySearch.text?.toString().orEmpty())
             }
-            .setNegativeButton("Keep", null)
+            .setNegativeButton(android.R.string.cancel, null)
             .show()
     }
 
-    /**
-     * Workspace chips switch the section without ever pretending a text model
-     * can produce media. An unavailable chip explains what engine is missing
-     * and the selection snaps back to Chat.
-     */
-    private fun setupWorkspaceChips() {
-        b.workspaceGroup.setOnCheckedStateChangeListener { group, checkedIds ->
-            val id = checkedIds.firstOrNull() ?: return@setOnCheckedStateChangeListener
-            val picked = when (id) {
-                R.id.chipImage -> Workspace.IMAGE
-                R.id.chipVideo -> Workspace.VIDEO
-                R.id.chipAudio -> Workspace.AUDIO
-                else -> Workspace.CHAT
-            }
-            if (picked == workspace) return@setOnCheckedStateChangeListener
-            if (picked.available) {
-                workspace = picked
-                toast("${picked.title} workspace")
-            } else {
-                alert(picked.title, picked.note)
-                group.check(R.id.chipChat)
-            }
-        }
-    }
-
-    /**
-     * Applies new sampling to the running model immediately.
-     *
-     * llama.cpp's sampler chain is rebuilt in place, so nothing reloads and the
-     * conversation keeps its cached context. A system prompt is stored here and
-     * used on the next prompt; models whose template has no system role drop it
-     * automatically inside the engine.
-     */
-    private fun showSettings() {
-        SettingsSheet.show(this, settingsStore) { settings, systemPrompt ->
-            engine.setSampling(settings)
-            toast(getString(R.string.settings_applied))
-            if (systemPrompt.isNotBlank() && engine.isLoaded && !engine.supportsSystemRole) {
-                toast("This model's chat template has no system role, so the system prompt is ignored.")
-            }
-        }
-    }
-
-    /**
-     * Incognito can be switched at any point in a conversation.
-     *
-     * The engine still receives every turn, so context is unbroken; only the
-     * turns marked private are withheld from disk. Leaving incognito resumes
-     * saving for later turns without retroactively exposing the private ones.
-     */
-    private fun toggleIncognito(enable: Boolean) {
-        incognito.setEnabled(enable)
-        updateIncognitoUi()
-        toast(getString(if (enable) R.string.incognito_on else R.string.incognito_off))
-    }
-
-    /** Keeps the top-bar icon and the subtitle telling the same story. */
-    private fun updateIncognitoUi() {
-        val on = incognito.enabled
-        b.btnIncognito.isChecked = on
-        b.btnIncognito.iconTint = ColorStateList.valueOf(
-            ContextCompat.getColor(this, if (on) R.color.brand else R.color.on_surface_variant)
-        )
-        b.toolbar.subtitle = if (on) getString(R.string.incognito_subtitle) else null
-    }
-
     private fun startNewChat() {
-        if (genJob?.isActive == true) { toast(getString(R.string.still_answering)); return }
-        saveChat()
-        history.clear()
-        incognito.reset()
-        updateIncognitoUi()
-        currentChatId = null
+        if (genJob?.isActive == true) {
+            toast(getString(R.string.still_answering))
+            return
+        }
+        currentChatId = chats.newId()
         currentChatTitle = "New chat"
-        resetTranscript(emptyList())
-        refreshHistory()
-    }
-
-    private fun openChat(session: ChatSession) {
-        if (genJob?.isActive == true) { toast(getString(R.string.still_answering)); return }
-        saveChat()
+        prefs.edit().putString(KEY_CHAT_ID, currentChatId).apply()
         history.clear()
-        session.messages.forEach { history.add(Turn(it.role, it.content)) }
-        incognito.reset()
-        updateIncognitoUi()
-        currentChatId = session.id
-        currentChatTitle = session.title
-        resetTranscript(history.toList())
-        refreshHistory()
-    }
-
-    /**
-     * Persists the public part of this conversation.
-     *
-     * Incognito turns are filtered out here rather than at capture time, so the
-     * live context the model sees is never altered by the privacy setting.
-     */
-    private fun saveChat() {
-        if (history.isEmpty()) return
-        val keep = incognito.publicIndexes(history.size)
-            .mapNotNull { history.getOrNull(it) }
-            .map { ChatMessage(it.role, it.content) }
-        if (keep.isEmpty()) return
-        val id = currentChatId ?: ChatSession().id.also { currentChatId = it }
-        chats.save(ChatSession(id = id, title = currentChatTitle, messages = keep))
-    }
-
-    /**
-     * Clears the transcript by reloading the renderer, then replays the given
-     * turns once the page reports ready. Replaying before onPageFinished would
-     * race the load and silently drop messages.
-     */
-    private fun resetTranscript(turns: List<Turn>) {
-        pendingTranscript = turns
-        rendererReady = false
-        b.webChat.loadUrl("file:///android_asset/chat.html")
+        replayTranscript()
     }
 
     private fun replayTranscript() {
-        pendingTranscript.forEach { addMessage(it.role, it.content) }
-        pendingTranscript = emptyList()
+        if (!rendererReady) return
+        val payload = history.joinToString(",") {
+            "{role:${JSONObject.quote(it.role)},content:${JSONObject.quote(it.content)}}"
+        }
+        b.webChat.evaluateJavascript("if(window.setMessages)setMessages([$payload]);", null)
     }
 
-    // ------------------------------------------------------------- startup
+    private fun saveChat() {
+        val saved = incognito.savedTurns(history)
+        if (saved.isEmpty()) return
+        if (currentChatId.isBlank()) currentChatId = chats.newId()
+        val title = saved.firstOrNull { it.role == "user" }?.content?.trim()?.lineSequence()?.firstOrNull()
+            ?.take(80)?.ifBlank { null } ?: currentChatTitle
+        currentChatTitle = title
+        chats.save(ChatRecord(currentChatId, title, System.currentTimeMillis(), saved))
+        prefs.edit().putString(KEY_CHAT_ID, currentChatId).apply()
+    }
 
-    /**
-     * Reopens the model used last, unless that model is what closed the app.
-     *
-     * A load that exhausts memory does not return an error. Android's
-     * low-memory killer takes the process, so nothing here runs again until the
-     * next launch, where auto-loading the same file repeats the kill. The
-     * marker breaks that cycle: it is written before the native call and
-     * cleared once the call returns, so finding it means the previous attempt
-     * died rather than failed.
-     */
+    private fun toggleIncognito(on: Boolean) {
+        if (on) incognito.enable(history.size) else {
+            incognito.disable(history.size)
+            saveChat()
+        }
+        updateIncognitoUi()
+        toast(if (on) getString(R.string.incognito_on) else getString(R.string.incognito_off))
+    }
+
+    private fun updateIncognitoUi() {
+        b.btnIncognito.isChecked = incognito.enabled
+        val color = ContextCompat.getColor(
+            this,
+            if (incognito.enabled) R.color.brand else R.color.on_surface_variant,
+        )
+        b.btnIncognito.iconTint = ColorStateList.valueOf(color)
+        b.btnIncognito.contentDescription = getString(
+            if (incognito.enabled) R.string.incognito_disable else R.string.incognito_enable,
+        )
+    }
+
+    private fun showSettings() {
+        SettingsSheet.show(
+            context = this,
+            store = settingsStore,
+            onApplied = {
+                if (engine.isLoaded) engine.setSampling(settingsStore.current())
+            },
+        )
+    }
+
+    // Kept for the existing non-drawer fallback and future large-screen use.
+    private fun showHistory() {
+        HistorySheet.show(
+            context = this,
+            records = chats.list(),
+            onOpen = ::openChat,
+            onDelete = { chats.delete(it) },
+        )
+    }
+
+    private fun showWorkspaceChooser() {
+        val values = Workspace.entries.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle(R.string.menu_sections)
+            .setSingleChoiceItems(values.map { it.title }.toTypedArray(), currentWorkspace.ordinal) { d, which ->
+                val picked = values[which]
+                if (picked == Workspace.CHAT) currentWorkspace = picked
+                else alert(picked.title, picked.message)
+                d.dismiss()
+            }
+            .show()
+    }
+
+    // ------------------------------------------------------------- restore
+
     private fun restoreLastModel() {
-        val last = store.lastModel() ?: return
-        val died = prefs.getString(KEY_LOADING, null)
-        val diedMode = prefs.getString(KEY_LOADING_MODE, null)
-        prefs.edit().remove(KEY_LOADING).remove(KEY_LOADING_MODE).commit()
-
-        modelPath = last.absolutePath
-
-        if (died == last.absolutePath) {
-            val exit = lastExitReason()
-            val advice = killedAdvice(last, diedMode, exit)
-            // Keep the report so the Copy button works after a kill, when no
-            // load ever finished to build normal diagnostics.
-            diagnostics = killedDiagnostics(last, diedMode, exit)
-            b.tvModel.text = getString(R.string.load_killed_short)
-            alert(getString(R.string.load_killed_title), advice)
-            return
+        modelPath = prefs.getString(KEY_MODEL, null)
+        currentChatId = prefs.getString(KEY_CHAT_ID, "").orEmpty()
+        chats.get(currentChatId)?.let {
+            currentChatTitle = it.title
+            history.addAll(it.turns)
         }
-        reload()
+        replayTranscript()
+
+        val path = modelPath
+        if (path != null && File(path).exists()) {
+            reload()
+        } else {
+            b.tvModel.text = getString(R.string.choose_model)
+            b.tvStats.text = if (engine.vulkanCompiled && !gpuCapability.available)
+                getString(R.string.gpu_unavailable_device)
+            else ""
+        }
     }
 
     /**
-     * Android's own record of why the previous main process ended. WebView and
-     * isolated helper exits are deliberately ignored; they otherwise produce
-     * misleading reports such as "isolated not needed" with zero memory.
+     * Previous versions could die inside a vendor Vulkan driver before the
+     * activity caught the failure. A marker is committed synchronously before
+     * every native load so the next launch stays alive on CPU and explains it.
      */
-    private fun lastExitReason(): String {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-            return "not available (needs Android 11 or newer)"
-        }
+    private fun consumeInterruptedLoad(): String? {
+        val path = prefs.getString(KEY_LOADING, null) ?: return null
+        val mode = prefs.getString(KEY_LOADING_MODE, "unknown")
+        prefs.edit().remove(KEY_LOADING).remove(KEY_LOADING_MODE).commit()
+        accelerator = Accelerator.CPU
+        return "The previous $mode load of ${File(path).name} ended before the engine returned. " +
+            "LocalMind stayed on CPU for this launch."
+    }
+
+    /** Android records why the process left, including native SIGSEGV. */
+    private fun previousExitReason(): String? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
         val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-        val info = runCatching {
-            am.getHistoricalProcessExitReasons(packageName, 0, 10)
-                .firstOrNull { it.processName == packageName }
-        }.getOrNull() ?: return "not recorded for LocalMind's main process"
-
-        val reason = when (info.reason) {
-            ApplicationExitInfo.REASON_LOW_MEMORY -> "LOW MEMORY (Android killed it to free RAM)"
-            ApplicationExitInfo.REASON_CRASH_NATIVE -> "NATIVE CRASH (engine or GPU driver)"
-            ApplicationExitInfo.REASON_CRASH -> "JAVA CRASH"
-            ApplicationExitInfo.REASON_SIGNALED -> "KILLED BY SIGNAL"
-            ApplicationExitInfo.REASON_ANR -> "NOT RESPONDING"
-            ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE -> "EXCESSIVE RESOURCE USE"
-            ApplicationExitInfo.REASON_USER_REQUESTED -> "CLOSED BY USER"
-            ApplicationExitInfo.REASON_EXIT_SELF -> "EXITED ITSELF"
-            ApplicationExitInfo.REASON_OTHER -> "OTHER"
-            else -> "code ${info.reason}"
+        val exit = am.getHistoricalProcessExitReasons(packageName, 0, 5).firstOrNull() ?: return null
+        val reason = when (exit.reason) {
+            ApplicationExitInfo.REASON_CRASH_NATIVE -> "native crash"
+            ApplicationExitInfo.REASON_CRASH -> "app crash"
+            ApplicationExitInfo.REASON_ANR -> "not responding"
+            ApplicationExitInfo.REASON_LOW_MEMORY -> "low memory"
+            ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE -> "resource limit"
+            else -> return null
         }
-        return buildString {
-            append(reason)
-            append("\nSignal/status: ${info.status}")
-            info.description?.takeIf { it.isNotBlank() }?.let { append("\nDetail: $it") }
-            append("\nMemory at exit: PSS ${fmt(info.pss * 1024)}, RSS ${fmt(info.rss * 1024)}")
-        }
+        return "$reason at ${java.text.DateFormat.getDateTimeInstance().format(exit.timestamp)}"
     }
 
-    /** Explains a process kill, which leaves no engine error to quote. */
-    private fun killedAdvice(f: File, mode: String?, exit: String): String = buildString {
-        append("Loading ")
-        append(f.name)
-        append(" (")
-        append(fmt(f.length()))
-        append(")")
-        if (mode != null) append(" in $mode mode")
-        append(" closed LocalMind last time.\n\n")
-        append("Android's reason:\n")
-        append(exit)
-        append("\n\nThis phone has ")
-        append(fmt(freeRam()))
-        append(" free right now.\n\n")
-        append("LocalMind has not re-opened that model, so the app stays usable. ")
-        append("Tap the model chip and press Copy to send this report.")
-    }
-
-    private fun killedDiagnostics(f: File, mode: String?, exit: String): String = buildString {
-        append("LocalMind ${BuildConfig.VERSION_NAME}\n")
-        append("Build: ${if (BuildConfig.VULKAN_COMPILED) "GPU (Vulkan) + CPU" else "CPU only"}\n")
-        append("Device: ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE}\n")
-        append("RAM: ${fmt(totalRam())} total, ${fmt(freeRam())} free\n")
-        append("Vulkan: ${gpuCapability.version}\n")
-        append("GPU availability: ${gpuCapability.reason}\n\n")
-        append("Model: ${f.name} (${fmt(f.length())})\n")
-        append("Mode when it died: ${mode ?: "unknown"}\n\n")
-        append("Previous exit:\n$exit")
+    private fun initialCrashContext(): String = buildString {
+        consumeInterruptedLoad()?.let { append(it) }
+        prefs.getString(KEY_ENGINE_CRASH, null)?.let {
+            if (isNotEmpty()) append("\n")
+            append(it)
+            prefs.edit().remove(KEY_ENGINE_CRASH).apply()
+        }
+        previousExitReason()?.let { exit ->
+            if (isNotEmpty()) append("\n")
+            append("Previous exit:\n$exit")
+        }
     }
 
     /** Conservative advisory estimate, not a load limit. */
@@ -579,7 +478,7 @@ class MainActivity : AppCompatActivity() {
     private fun applyBottomPadding() {
         val keyboard = maxOf(imeBottom, measuredKeyboard)
         val bottom = if (keyboard > 0) keyboard else barBottom
-        b.root.updatePadding(top = barTop, bottom = bottom)
+        b.contentRoot.updatePadding(top = barTop, bottom = bottom)
     }
 
     private fun scrollChatToEnd() {
@@ -598,26 +497,23 @@ class MainActivity : AppCompatActivity() {
      *     1.3 on devices whose GPU driver implements only 1.1.
      *  2. The apiVersion each VkPhysicalDevice reports, read by the probe in
      *     vulkan-probe.cpp using Vulkan 1.0 calls only. This is what the engine
-     *     actually has to run against, so it is authoritative.
+     *     will really face.
      *
-     * Relying on (1) alone is why a driver at 1.1.128 still saw GPU modes and
-     * then crashed. No phone model or GPU name appears anywhere in this logic.
+     * A non-zero physical-device answer therefore wins over the declaration.
+     * The fallback exists only for a broken loader that cannot enumerate GPUs.
      */
     private fun detectGpuCapability(): GpuCapability {
         if (!engine.vulkanCompiled) {
-            return GpuCapability(false, "not compiled", "unavailable in this CPU-only APK")
-        }
-        if (LlamaEngine.loadError != null) {
-            return GpuCapability(false, "unknown", "unavailable because the inference library did not load")
+            return GpuCapability(false, "not included", "unavailable in this CPU-only APK")
         }
 
-        val declared = packageManager.systemAvailableFeatures.firstOrNull {
-            it.name == PackageManager.FEATURE_VULKAN_HARDWARE_VERSION
-        }?.version ?: 0
-        val driver = engine.deviceVulkanVersion()
+        val declared = packageManager.getSystemAvailableFeatures()
+            .firstOrNull { it.name == PackageManager.FEATURE_VULKAN_HARDWARE_VERSION }
+            ?.version ?: 0
+        val driver = runCatching { engine.vulkanApiVersion() }.getOrDefault(0)
 
-        if (declared <= 0 && driver <= 0) {
-            return GpuCapability(false, "not available", "unavailable because this device exposes no Vulkan GPU")
+        if (driver <= 0 && declared <= 0) {
+            return GpuCapability(false, "not reported", "unavailable: Android reports no Vulkan GPU")
         }
 
         // The driver's own number decides when it is known; the declaration is
@@ -730,11 +626,12 @@ class MainActivity : AppCompatActivity() {
         b.tvModel.text = getString(R.string.copying_model)
         b.btnImport.isEnabled = false
         lifecycleScope.launch {
-            val result = withContext(Dispatchers.IO) { store.import(uri) }
+            val result = withContext(kotlinx.coroutines.Dispatchers.IO) { store.import(uri) }
             b.btnImport.isEnabled = true
             when (result) {
                 is ModelStore.ImportResult.Success -> {
                     modelPath = result.file.absolutePath
+                    prefs.edit().putString(KEY_MODEL, modelPath).apply()
                     reload()
                 }
                 is ModelStore.ImportResult.NotEnoughSpace -> {
@@ -772,11 +669,6 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        // GGUF weights are memory-mapped and paged on demand. A file can be
-        // larger than ActivityManager.availMem and still load successfully, as
-        // these Gemma 4 test models already proved on this device. CPU mode is
-        // never gated. GPU buffers are not evictable, so the engine caps the
-        // number of offloaded layers to what free RAM can hold.
         b.tvModel.text = getString(R.string.loading_model, f.name, want.label())
         b.tvStats.text = ""
         b.btnSend.isEnabled = false
@@ -786,9 +678,6 @@ class MainActivity : AppCompatActivity() {
             engine.stop()
             genJob?.cancelAndJoin()
             loadMutex.withLock {
-                // Survives a process kill; cleared as soon as the call returns,
-                // however it returned. This must be synchronous: apply() can be
-                // lost if Android kills the process during the native load.
                 prefs.edit()
                     .putString(KEY_LOADING, path)
                     .putString(KEY_LOADING_MODE, want.label())
@@ -796,12 +685,12 @@ class MainActivity : AppCompatActivity() {
                 val free = freeRam()
                 val size = f.length()
                 val startedAt = SystemClock.elapsedRealtime()
-                val r = withContext(Dispatchers.Default) { engine.load(path, want, free, size) }
+                val r = withContext(kotlinx.coroutines.Dispatchers.Default) {
+                    engine.load(path, want, free, size)
+                }
                 loadSeconds = (SystemClock.elapsedRealtime() - startedAt) / 1000.0
                 prefs.edit().remove(KEY_LOADING).remove(KEY_LOADING_MODE).commit()
 
-                // A fresh handle starts with default sampling, so the user's
-                // stored preset is re-applied after every successful load.
                 if (r.ok) engine.setSampling(settingsStore.current())
 
                 b.btnImport.isEnabled = true
@@ -826,11 +715,6 @@ class MainActivity : AppCompatActivity() {
     private var lastFirstTokenSeconds = 0.0
     private var lastTokensPerSecond = 0.0
 
-    /**
-     * Stop belongs to generation only, and an idle Stop button has repeatedly
-     * been read as "the app is stuck". Send is the opposite: enabled only when
-     * a model is loaded and nothing is being generated.
-     */
     private fun setGeneratingUi(active: Boolean) {
         b.btnStop.isEnabled = active
         b.btnStop.visibility = if (active) View.VISIBLE else View.GONE
@@ -845,8 +729,6 @@ class MainActivity : AppCompatActivity() {
         if (!engine.isLoaded || loadMutex.isLocked) { toast(getString(R.string.model_not_ready)); return }
 
         b.etInput.setText("")
-        // The turn is marked before it is appended, so a message typed while
-        // incognito is on never reaches disk even though the model still sees it.
         incognito.markTurn(history.size)
         history.add(Turn("user", text))
         if (currentChatTitle == "New chat") currentChatTitle = text
@@ -858,9 +740,6 @@ class MainActivity : AppCompatActivity() {
         val started = SystemClock.elapsedRealtime()
         lastFirstTokenSeconds = 0.0
         setGeneratingUi(true)
-        // A slow device can take tens of seconds before the first token. An
-        // empty bubble with no counter looks identical to a hang, so the wait
-        // is reported from the first second instead of from the first token.
         b.tvStats.text = getString(R.string.generating_waiting)
 
         genJob = lifecycleScope.launch {
@@ -885,19 +764,12 @@ class MainActivity : AppCompatActivity() {
                     saveChat()
                 }
             } finally {
-                // Finalises any equation that was held back mid stream.
                 b.webChat.evaluateJavascript("if(window.finishLast)finishLast();", null)
                 setGeneratingUi(false)
             }
         }
     }
 
-    /**
-     * Speed is reported from the engine's decode count, not from the number of
-     * emitted strings: the native side returns an empty piece while a UTF-8
-     * sequence is incomplete and buffers text while a stop marker may still be
-     * forming, so counting emissions once showed a full sentence as "1 tokens".
-     */
     private fun updateStats(startedMs: Long) {
         val tokens = engine.lastGeneratedTokens
         val secs = (SystemClock.elapsedRealtime() - startedMs) / 1000.0
@@ -919,11 +791,6 @@ class MainActivity : AppCompatActivity() {
 
     // ------------------------------------------------------------- diagnostics
 
-    /**
-     * llama.cpp's own message leads. The suggestions that follow are filtered
-     * to the ones this failure and this device actually support, so the dialog
-     * stops listing causes that cannot apply.
-     */
     private fun loadAdvice(f: File, r: LoadResult): String = buildString {
         append(r.error.ifBlank { "The engine refused the file without giving a reason." })
 
@@ -1004,8 +871,6 @@ class MainActivity : AppCompatActivity() {
             } else {
                 "\n\nGPU: unavailable in this CPU-only APK"
             }
-            // With no model loaded the chip doubles as the renderer check, so
-            // maths support can be confirmed before any download finishes.
             AlertDialog.Builder(this)
                 .setTitle(R.string.diagnostics_title)
                 .setMessage("No model is loaded yet.$capability\n\nRun the maths renderer self test instead?")

@@ -8,10 +8,11 @@ import com.localmind.app.engine.SamplingSettings
  * Persists the user's generation choices.
  *
  * Kept out of MainActivity so the settings screen, the engine and the activity
- * each stay replaceable. Two things are stored: which preset is selected, and
- * the custom numbers used only when the preset is CUSTOM. A named preset always
- * wins over the stored numbers, which is what makes Reset a plain return to the
- * Auto preset rather than a separate code path.
+ * each stay replaceable. Three things are stored: which preset is selected, the
+ * custom numbers used only when the preset is CUSTOM, and the personalisation
+ * instructions. A named preset always wins over the stored numbers, which is
+ * what makes Reset a plain return to the Auto preset rather than a separate
+ * code path.
  *
  * Nothing here is tuned to a model or a phone; these are general sampling
  * properties that hold for any GGUF.
@@ -25,9 +26,36 @@ class GenerationSettingsStore(context: Context) {
         get() = prefs.getString(KEY_PRESET, SamplingPreset.DEFAULT.name) ?: SamplingPreset.DEFAULT.name
         set(value) { prefs.edit().putString(KEY_PRESET, value).apply() }
 
-    var systemPrompt: String
+    /**
+     * Whether the stored instructions are sent to the model.
+     *
+     * Kept separate from the text so switching personalisation off never
+     * destroys what the user wrote. Defaults to on, so an instruction saved
+     * before this switch existed keeps working exactly as it did.
+     */
+    var personaEnabled: Boolean
+        get() = prefs.getBoolean(KEY_PERSONA_ON, true)
+        set(value) { prefs.edit().putBoolean(KEY_PERSONA_ON, value).apply() }
+
+    /**
+     * The user's own words, as typed. This is what the editor shows and saves;
+     * it is never cleared by the switch.
+     */
+    var systemPromptText: String
         get() = prefs.getString(KEY_SYSTEM, "") ?: ""
         set(value) { prefs.edit().putString(KEY_SYSTEM, value.trim()).apply() }
+
+    /**
+     * What the model should actually be told, which is nothing while the switch
+     * is off.
+     *
+     * Resolving the switch here rather than at each call site means prompt
+     * building, the diagnostics report and the "this template has no system
+     * role" warning all stay correct without knowing the switch exists.
+     */
+    var systemPrompt: String
+        get() = if (personaEnabled) systemPromptText else ""
+        set(value) { systemPromptText = value }
 
     /** True once the user has saved their own numbers at least once. */
     private val hasCustom: Boolean get() = prefs.contains(KEY_TEMP)
@@ -56,7 +84,12 @@ class GenerationSettingsStore(context: Context) {
         presetName = preset.name
     }
 
-    /** Back to Auto, and the custom numbers are forgotten. */
+    /**
+     * Back to Auto, and the custom numbers are forgotten.
+     *
+     * Personalisation is deliberately left alone: it is the user's writing, not
+     * a sampling number, and losing it to a sampling reset would be a surprise.
+     */
     fun reset() {
         prefs.edit()
             .putString(KEY_PRESET, SamplingPreset.DEFAULT.name)
@@ -83,6 +116,7 @@ class GenerationSettingsStore(context: Context) {
         const val CUSTOM = "CUSTOM"
         const val KEY_PRESET = "preset"
         const val KEY_SYSTEM = "system_prompt"
+        const val KEY_PERSONA_ON = "persona_enabled"
         const val KEY_TEMP = "temp"
         const val KEY_TOPK = "topk"
         const val KEY_TOPP = "topp"

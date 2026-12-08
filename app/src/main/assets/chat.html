@@ -27,14 +27,20 @@ body{font-family:Roboto,system-ui,-apple-system,sans-serif;margin:0;padding:8px 
 .cbtn.done{color:var(--ok)}
 .body{min-width:0}
 .body>p:first-child,.body>h1:first-child,.body>h2:first-child,.body>h3:first-child{margin-top:0}
-.body>p:last-child,.body>ol:last-child,.body>ul:last-child,.body>pre:last-child{margin-bottom:0}
+.body>p:last-child,.body>ol:last-child,.body>ul:last-child,.body>pre:last-child,.body>.codewrap:last-child{margin-bottom:0}
 p{margin:.58em 0}
 h1,h2,h3,h4{line-height:1.25;margin:1em 0 .4em;color:#fff}
 h1{font-size:1.35em}h2{font-size:1.22em}h3{font-size:1.1em}
 ul,ol{padding-left:1.35em;margin:.55em 0}li{padding-left:.15em;margin:.28em 0}
 strong{color:#fff;font-weight:700}
 blockquote{margin:.7em 0;padding:.1em 0 .1em 12px;border-left:3px solid var(--accent);color:#d5d0dd}
-pre{background:#09090d;border:1px solid #2b2b34;padding:14px 12px 12px;border-radius:12px;overflow-x:auto;position:relative;margin:.75em 0}
+/* The right padding keeps the first line of code clear of the copy icon. */
+pre{background:#09090d;border:1px solid #2b2b34;padding:14px 48px 12px 12px;border-radius:12px;overflow-x:auto;position:relative;margin:.75em 0}
+/* The copy button lives on the wrapper, not inside the scrolling pre, so it
+   stays in the corner while long lines scroll underneath it. */
+.codewrap{position:relative;margin:.75em 0}
+.codewrap>pre{margin:0}
+.codewrap>.cbtn{position:absolute;top:6px;right:6px;z-index:2;background:#09090d;border:1px solid #2b2b34}
 code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;color:#eeeaf4}
 :not(pre)>code{background:#1a1a21;border:1px solid #2c2c35;border-radius:5px;padding:1px 5px}
 .tablewrap{overflow-x:auto;margin:.7em 0;border:1px solid var(--line);border-radius:10px}
@@ -144,6 +150,33 @@ function slotHtml(slot){
   if(slot.display)return '<div class="mathblock"><div class="mathscroll">'+body+'</div><button class="texbtn" aria-label="Copy LaTeX" data-tex="'+enc+'">'+ICON_COPY+'</button></div>';
   return '<span class="mathinline" data-tex="'+enc+'">'+body+'</span>';
 }
+/*
+ * Some small models indent every line of a reply by two to four spaces.
+ * Markdown reads four-space-indented text as a code block, so the whole
+ * answer appeared as monospace with literal ** markers and raw \begin{align*}
+ * instead of rendered maths. Remove the indentation that every line shares,
+ * which keeps relative indentation (nested lists, code inside fences) intact.
+ *
+ * Guarded twice so genuine indented code is never unwrapped: the shift only
+ * happens when every non-empty line is indented AND the text carries at least
+ * one Markdown or maths marker.
+ */
+var LOOKS_FORMATTED=/(\*\*|^\s*#{1,6}\s|\$|\\\(|\\\[|\\begin\{|^\s*[-*+]\s|^\s*\d+\.\s|```)/m;
+function dedent(s){
+  if(s.indexOf('\n')===-1&&!/^[ \t]/.test(s))return s;
+  var lines=s.split('\n'),min=null,i,lead;
+  for(i=0;i<lines.length;i++){
+    if(!lines[i].trim())continue;
+    lead=lines[i].match(/^[ \t]*/)[0].replace(/\t/g,'    ').length;
+    if(lead===0)return s;
+    if(min===null||lead<min)min=lead;
+  }
+  if(!min)return s;
+  if(!LOOKS_FORMATTED.test(s))return s;
+  var re=new RegExp('^[ \\t]{0,'+min+'}');
+  for(i=0;i<lines.length;i++)lines[i]=lines[i].replace(re,'');
+  return lines.join('\n');
+}
 function extractMath(s,put,lenient){
   s=s.replace(/\$\$([\s\S]+?)\$\$/g,function(m,tex){return put({kind:'math',tex:tex,display:true,lenient:lenient})});
   s=s.replace(/\\\[([\s\S]+?)\\\]/g,function(m,tex){return put({kind:'math',tex:tex,display:true,lenient:lenient})});
@@ -242,7 +275,11 @@ function toHtml(md,streaming){
   function put(o){slots.push(o);return SLOT_OPEN+(slots.length-1)+SLOT_CLOSE}
   var s=String(md==null?'':md);
 
-  /* 0. Stopped mid-generation: if a ``` fence was left unclosed, synthesise
+  /* 0. Drop indentation shared by every line, so a uniformly indented reply
+        is read as prose rather than as a Markdown code block. */
+  s=dedent(s);
+
+  /* 0b. Stopped mid-generation: if a ``` fence was left unclosed, synthesise
         the closing one so step 1 routes the content rather than leaking the
         backticks into the Markdown pass. Streaming already holds the tail
         incomplete block at step 2, so this only runs on finished replies. */
@@ -312,7 +349,7 @@ function toHtml(md,streaming){
 /* Human-readable plain text for pasting into WhatsApp and other chat apps:
    strips Markdown markers and math delimiters, keeps the words and code. */
 function plainText(md){
-  var s=String(md==null?'':md);
+  var s=dedent(String(md==null?'':md));
   s=s.replace(/```[a-zA-Z0-9]*\n?([\s\S]*?)```/g,function(m,c){return c.replace(/\n$/,'')});
   s=s.replace(/`([^`]+)`/g,'$1');
   s=s.replace(/\$\$([\s\S]+?)\$\$/g,'$1').replace(/\\\[([\s\S]+?)\\\]/g,'$1').replace(/\\\(([\s\S]+?)\\\)/g,'$1');
@@ -329,7 +366,22 @@ function plainText(md){
 function wire(el,outcards){
   var i,n,tex=el.querySelectorAll('.texbtn');for(i=0;i<tex.length;i++){n=tex[i];if(n.dataset.wired)continue;n.dataset.wired='1';n.onclick=(function(node){return function(){copy(decodeURIComponent(node.dataset.tex),node)}})(n)}
   var inline=el.querySelectorAll('.mathinline');for(i=0;i<inline.length;i++){n=inline[i];if(n.dataset.wired)continue;n.dataset.wired='1';n.onclick=(function(node){return function(){copy(decodeURIComponent(node.dataset.tex))}})(n)}
-  var pres=el.querySelectorAll('pre');for(i=0;i<pres.length;i++){n=pres[i];if(n.dataset.wired)continue;n.dataset.wired='1';var btn=document.createElement('button');btn.className='cbtn';btn.setAttribute('aria-label','Copy code');btn.innerHTML=ICON_COPY;btn.style.cssText='position:absolute;top:6px;right:6px';btn.onclick=(function(pre,b){return function(){var c=pre.querySelector('code');copy(c?c.innerText:pre.innerText,b)}})(n,btn);n.appendChild(btn)}
+  /* Each pre gets a positioned wrapper so the copy button sits in the corner
+     of the block instead of scrolling with the code, and the pre's own right
+     padding keeps the first line of code out from under the icon. */
+  var pres=el.querySelectorAll('pre');
+  for(i=0;i<pres.length;i++){
+    n=pres[i];
+    if(n.dataset.wired)continue;
+    n.dataset.wired='1';
+    var wrap=document.createElement('div');
+    wrap.className='codewrap';
+    if(n.parentNode){n.parentNode.insertBefore(wrap,n);wrap.appendChild(n)}
+    var btn=document.createElement('button');
+    btn.className='cbtn';btn.setAttribute('aria-label','Copy code');btn.innerHTML=ICON_COPY;
+    btn.onclick=(function(pre,b){return function(){var c=pre.querySelector('code');copy(c?c.innerText:pre.innerText,b)}})(n,btn);
+    (wrap.parentNode?wrap:n).appendChild(btn);
+  }
   if(outcards&&outcards.length)wireOutcards(el,outcards);
 }
 function fill(body,md,streaming){
@@ -354,5 +406,8 @@ function updateLast(md){
 }
 function finishLast(){var idx=sources.length-1;if(idx<0)return;var nodes=chat.querySelectorAll('.msg');if(!nodes.length)return;fill(nodes[nodes.length-1].querySelector('.body'),sources[idx],false);window.scrollTo(0,document.body.scrollHeight)}
 function scrollToEnd(){window.scrollTo(0,document.body.scrollHeight)}
-function selfTest(){addMessage('assistant','Inline $E=mc^2$ and a fraction $\\frac{1}{2}$.\n\nDisplay:\n\n$$x=\\frac{-b\\pm\\sqrt{b^2-4ac}}{2a}$$\n\nBracket form:\n\n\\[\\int_0^1 x^2\\,dx=\\frac{1}{3}\\]\n\nCases:\n\n$$\\begin{cases} x & x\\ge 0 \\\\ -x & x<0 \\end{cases}$$\n\nFull-reply LaTeX wrap (should render as maths, not monospace):\n\n```latex\n\\tan(15^\\circ)=\\tan(45^\\circ-30^\\circ)=\\frac{1-\\tfrac{1}{\\sqrt{3}}}{1+\\tfrac{1}{\\sqrt{3}}}=2-\\sqrt{3}\n```\n\nFull-reply Markdown wrap (should render with **bold** and lists, not monospace):\n\n```markdown\n1. **Rewrite** the angle as a difference.\n2. **Apply** the tangent-of-difference identity.\n3. Simplify to get $2-\\sqrt{3}$.\n```\n\nCode must stay literal:\n\n```python\nprint("$x^2$ stays text")\n```\n\nShort output card:\n\n```whatsapp\nHey! Just wanted to follow up on our conversation. Let me know if you need anything.\n```\n\nLong artifact card (should clamp):\n\n```plan\nDay 1: Set up the project and read the brief.\nDay 2: Draft the outline and gather references.\nDay 3: Write the first section.\nDay 4: Write the second section.\nDay 5: Write the third section.\nDay 6: Review and edit for clarity.\nDay 7: Add examples and figures.\nDay 8: Proofread the whole document.\nDay 9: Get feedback from a reviewer.\nDay 10: Apply the feedback.\nDay 11: Final formatting pass.\nDay 12: Export and share.\nDay 13: Collect comments.\nDay 14: Ship the final version.\n```\n\nA price such as $5 is not maths.\n\nDangling marker test: **this bold never closes')}
+function selfTest(){addMessage('assistant','Inline $E=mc^2$ and a fraction $\\frac{1}{2}$.\n\nDisplay:\n\n$$x=\\frac{-b\\pm\\sqrt{b^2-4ac}}{2a}$$\n\nBracket form:\n\n\\[\\int_0^1 x^2\\,dx=\\frac{1}{3}\\]\n\nCases:\n\n$$\\begin{cases} x & x\\ge 0 \\\\ -x & x<0 \\end{cases}$$\n\nFull-reply LaTeX wrap (should render as maths, not monospace):\n\n```latex\n\\tan(15^\\circ)=\\tan(45^\\circ-30^\\circ)=\\frac{1-\\tfrac{1}{\\sqrt{3}}}{1+\\tfrac{1}{\\sqrt{3}}}=2-\\sqrt{3}\n```\n\nFull-reply Markdown wrap (should render with **bold** and lists, not monospace):\n\n```markdown\n1. **Rewrite** the angle as a difference.\n2. **Apply** the tangent-of-difference identity.\n3. Simplify to get $2-\\sqrt{3}$.\n```\n\nCode must stay literal:\n\n```python\nprint("$x^2$ stays text")\n```\n\nShort output card:\n\n```whatsapp\nHey! Just wanted to follow up on our conversation. Let me know if you need anything.\n```\n\nLong artifact card (should clamp):\n\n```plan\nDay 1: Set up the project and read the brief.\nDay 2: Draft the outline and gather references.\nDay 3: Write the first section.\nDay 4: Write the second section.\nDay 5: Write the third section.\nDay 6: Review and edit for clarity.\nDay 7: Add examples and figures.\nDay 8: Proofread the whole document.\nDay 9: Get feedback from a reviewer.\nDay 10: Apply the feedback.\nDay 11: Final formatting pass.\nDay 12: Export and share.\nDay 13: Collect comments.\nDay 14: Ship the final version.\n```\n\nA price such as $5 is not maths.\n\nDangling marker test: **this bold never closes');
+  /* Uniformly indented reply: must render as prose with bold and maths. */
+  addMessage('assistant','    **Rewrite** the angle as a difference.\n\n    \\begin{align*}\n    \\tan 15^\\circ &= \\tan(45^\\circ-30^\\circ)\\\\\n    &= 2-\\sqrt{3}\n    \\end{align*}\n\n    Final answer: $2-\\sqrt{3}$.');
+}
 </script></body></html>

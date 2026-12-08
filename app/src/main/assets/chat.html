@@ -16,7 +16,11 @@ body{font-family:Roboto,system-ui,-apple-system,sans-serif;margin:0;padding:8px 
 .assistant{width:100%;padding:28px 4px 8px;border-bottom:1px solid rgba(45,45,53,.75)}
 .role{position:absolute;top:8px;left:14px;font-size:10px;line-height:1;letter-spacing:.1em;color:var(--muted);text-transform:uppercase}
 .assistant .role{left:4px;color:#c9c4d1}
+/* One copy icon per message, top-right. The body reserves space under the
+   copybar so the icon never lands on top of the first line of text. */
 .copybar{position:absolute;top:4px;right:2px;display:flex;gap:2px}
+.assistant .body{padding-right:44px}
+.user .body{padding-right:40px}
 .cbtn{display:inline-flex;align-items:center;justify-content:center;background:transparent;color:#817c8c;border:0;border-radius:8px;padding:6px;font-family:inherit;cursor:pointer;-webkit-tap-highlight-color:transparent}
 .cbtn svg{width:16px;height:16px;display:block}
 .cbtn:active{color:var(--accent)}
@@ -64,8 +68,6 @@ var SLOT_RE=/\uE000LM(\d+)\uE001/g;
 /* Icon-only copy affordances (Claude-style): clipboard glyph, flips to a tick on tap. */
 var ICON_COPY='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"></rect><path d="M5 15V5a2 2 0 0 1 2-2h10"></path></svg>';
 var ICON_DONE='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7"></path></svg>';
-/* Raw-markdown copy: angle brackets, distinct from the clean clipboard. */
-var ICON_RAW='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="8 7 3 12 8 17"></polyline><polyline points="16 7 21 12 16 17"></polyline></svg>';
 
 /*
  * Language tags that mean "this is paste-ready output, not code".
@@ -92,6 +94,22 @@ var TAG_LABEL={
   article:'Article',list:'List'
 };
 
+/*
+ * Language tags that are maths. Small local models often wrap the entire
+ * derivation in ```latex ... ``` and expect the UI to display equations;
+ * before this was handled the whole reply appeared as monospace code with
+ * literal ** markers and no equations. These are treated as one big display
+ * block through the normal maths pipeline.
+ */
+var MATH_TAGS={latex:1,tex:1,math:1};
+
+/*
+ * Language tags that mean "this is already Markdown, do not quote it".
+ * The content is unwrapped so the normal Markdown pass handles it. Without
+ * this, replies that start with ```markdown kept every ** literal.
+ */
+var MD_TAGS={markdown:1,md:1};
+
 (function boot(){
   var missing=[];
   if(typeof katex==='undefined'||!katex.renderToString)missing.push('KaTeX');
@@ -104,7 +122,16 @@ document.addEventListener('click',function(e){var n=e.target;while(n&&n!==docume
 function flash(btn){if(!btn)return;var kept=btn.innerHTML;btn.classList.add('done');btn.innerHTML=ICON_DONE;if(btn._t)clearTimeout(btn._t);btn._t=setTimeout(function(){btn.classList.remove('done');btn.innerHTML=kept},1100)}
 function copy(t,btn){if(window.Android&&window.Android.copyText)window.Android.copyText(t);else if(navigator.clipboard)navigator.clipboard.writeText(t);flash(btn)}
 function escapeHtml(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}
-function mathHtml(tex,display){try{return katex.renderToString(tex,{displayMode:display,throwOnError:true,strict:'ignore',output:'html',trust:false})}catch(e){return '<span class="mathbad">Equation could not be rendered</span>'}}
+/* lenient=true lets KaTeX render partial LaTeX while the model is still
+   streaming (unknown commands become red inline markers instead of throwing).
+   Finished replies use strict mode so broken equations stay visible. */
+function mathHtml(tex,display,lenient){
+  try{
+    return katex.renderToString(tex,{displayMode:display,throwOnError:!lenient,strict:'ignore',output:'html',trust:false});
+  }catch(e){
+    return '<span class="mathbad">Equation could not be rendered</span>';
+  }
+}
 function slotHtml(slot){
   if(slot.kind==='pending')return '<span class="pending">\u2026</span>';
   if(slot.kind==='code')return escapeHtml(slot.raw);
@@ -113,19 +140,54 @@ function slotHtml(slot){
        expanded by wireOutcards() so the copy button can reference the text. */
     return '<div class="outcard" data-outidx="'+slot.idx+'"></div>';
   }
-  var tex=slot.tex,body=mathHtml(tex,slot.display),enc=encodeURIComponent(tex);
+  var tex=slot.tex,body=mathHtml(tex,slot.display,slot.lenient),enc=encodeURIComponent(tex);
   if(slot.display)return '<div class="mathblock"><div class="mathscroll">'+body+'</div><button class="texbtn" aria-label="Copy LaTeX" data-tex="'+enc+'">'+ICON_COPY+'</button></div>';
   return '<span class="mathinline" data-tex="'+enc+'">'+body+'</span>';
 }
-function extractMath(s,put){
-  s=s.replace(/\$\$([\s\S]+?)\$\$/g,function(m,tex){return put({kind:'math',tex:tex,display:true})});
-  s=s.replace(/\\\[([\s\S]+?)\\\]/g,function(m,tex){return put({kind:'math',tex:tex,display:true})});
-  s=s.replace(/\\begin\{(align\*?|aligned|alignat\*?|cases|equation\*?|gather\*?|split|array|[bBpvV]?matrix|smallmatrix)\}([\s\S]+?)\\end\{\1\}/g,function(m){return put({kind:'math',tex:m,display:true})});
-  s=s.replace(/\\\(([\s\S]+?)\\\)/g,function(m,tex){return put({kind:'math',tex:tex,display:false})});
-  s=s.replace(/(^|[^\\$])\$(?!\s)((?:\\.|[^$\\\n])+?)\$(?!\d)/g,function(m,pre,tex){return pre+put({kind:'math',tex:tex,display:false})});
+function extractMath(s,put,lenient){
+  s=s.replace(/\$\$([\s\S]+?)\$\$/g,function(m,tex){return put({kind:'math',tex:tex,display:true,lenient:lenient})});
+  s=s.replace(/\\\[([\s\S]+?)\\\]/g,function(m,tex){return put({kind:'math',tex:tex,display:true,lenient:lenient})});
+  s=s.replace(/\\begin\{(align\*?|aligned|alignat\*?|cases|equation\*?|gather\*?|split|array|[bBpvV]?matrix|smallmatrix)\}([\s\S]+?)\\end\{\1\}/g,function(m){return put({kind:'math',tex:m,display:true,lenient:lenient})});
+  s=s.replace(/\\\(([\s\S]+?)\\\)/g,function(m,tex){return put({kind:'math',tex:tex,display:false,lenient:lenient})});
+  s=s.replace(/(^|[^\\$])\$(?!\s)((?:\\.|[^$\\\n])+?)\$(?!\d)/g,function(m,pre,tex){return pre+put({kind:'math',tex:tex,display:false,lenient:lenient})});
   return s;
 }
-function holdIncomplete(s,put){var m=s.match(/\$\$|\\\[|\\\(|\\begin\{[a-zA-Z*]+\}|\$/);if(!m)return s;return s.slice(0,m.index)+put({kind:'pending'})}
+/* During streaming, render incomplete maths best-effort so equations appear
+   as the model types them rather than only after the block closes. Picks the
+   latest unclosed delimiter in the buffer and feeds the partial LaTeX
+   through KaTeX in lenient mode. */
+function holdIncomplete(s,put){
+  var markers=[
+    {open:'$$',close:'$$',display:true},
+    {open:'\\[',close:'\\]',display:true},
+    {open:'\\(',close:'\\)',display:false}
+  ];
+  var cutAt=-1,cutDisplay=true;
+  for(var i=0;i<markers.length;i++){
+    var idx=s.lastIndexOf(markers[i].open);
+    if(idx===-1)continue;
+    var after=s.indexOf(markers[i].close,idx+markers[i].open.length);
+    if(after!==-1)continue; // closed after; not pending
+    if(idx>cutAt){cutAt=idx;cutDisplay=markers[i].display}
+  }
+  var beginRe=/\\begin\{([a-zA-Z*]+)\}/g,bm;
+  while((bm=beginRe.exec(s))!==null){
+    var endTag='\\end{'+bm[1]+'}';
+    if(s.indexOf(endTag,bm.index+bm[0].length)!==-1)continue;
+    if(bm.index>cutAt){cutAt=bm.index;cutDisplay=true}
+  }
+  // Also hold a single stray '$' that could still become inline maths.
+  var dollar=s.lastIndexOf('$');
+  if(dollar!==-1&&dollar>cutAt&&s.indexOf('$',dollar+1)===-1&&s.charAt(dollar-1)!=='\\'&&s.charAt(dollar-1)!=='$'){
+    cutAt=dollar;cutDisplay=false;
+  }
+  if(cutAt===-1)return s;
+  var partial=s.slice(cutAt);
+  // Strip only the open delimiter for best-effort rendering.
+  var tex=partial.replace(/^\$\$|^\\\[|^\\\(|^\$/,'');
+  if(!tex.trim())return s.slice(0,cutAt)+put({kind:'pending'});
+  return s.slice(0,cutAt)+put({kind:'math',tex:tex,display:cutDisplay,lenient:true});
+}
 /* After code and math are slotted out, a model may still leave an odd number
    of ** markers. marked would print the last one literally, so drop it. */
 function balanceEmphasis(s){
@@ -180,13 +242,35 @@ function toHtml(md,streaming){
   function put(o){slots.push(o);return SLOT_OPEN+(slots.length-1)+SLOT_CLOSE}
   var s=String(md==null?'':md);
 
-  /* 1. Slot out fenced blocks first.
-        Paste-ready tags become outcard slots; everything else stays as code. */
+  /* 0. Stopped mid-generation: if a ``` fence was left unclosed, synthesise
+        the closing one so step 1 routes the content rather than leaking the
+        backticks into the Markdown pass. Streaming already holds the tail
+        incomplete block at step 2, so this only runs on finished replies. */
+  if(!streaming){
+    var fenceCount=(s.match(/```/g)||[]).length;
+    if(fenceCount%2===1)s=s+'\n```';
+  }
+
+  /* 1. Slot out fenced blocks.
+        - MATH_TAGS (latex/tex/math) go into the maths pipeline as a display
+          block, so a whole ```latex reply renders as equations instead of
+          monospace text with literal ** markers.
+        - MD_TAGS (markdown/md) are unwrapped; the inner content is re-exposed
+          to the rest of the pipeline so marked still parses its ** and lists.
+        - PASTE_TAGS become copyable output cards.
+        - Everything else stays as a code block with its existing copy button. */
   s=s.replace(/```([a-zA-Z0-9_-]*)\n?([\s\S]*?)```/g,function(m,lang,content){
     var tag=lang.trim().toLowerCase();
+    var body=content.replace(/\n$/,'');
+    if(tag&&MATH_TAGS[tag]){
+      return put({kind:'math',tex:body,display:true,lenient:streaming});
+    }
+    if(tag&&MD_TAGS[tag]){
+      return body; // leave as Markdown for marked to parse
+    }
     if(tag&&PASTE_TAGS[tag]){
       var idx=outcards.length;
-      outcards.push({tag:tag,text:content.replace(/\n$/,'')});
+      outcards.push({tag:tag,text:body});
       return put({kind:'outcard',idx:idx});
     }
     return put({kind:'code',raw:m});
@@ -200,8 +284,11 @@ function toHtml(md,streaming){
   /* 3. Inline code. */
   s=s.replace(/`[^`\n]+`/g,function(m){return put({kind:'code',raw:m})});
 
-  /* 4. Math. */
-  s=extractMath(s,put);if(streaming)s=holdIncomplete(s,put);
+  /* 4. Math. Finished replies use strict KaTeX; while streaming we also allow
+        the tail incomplete block to render best-effort so equations appear
+        progressively instead of popping in only at the end. */
+  s=extractMath(s,put,streaming);
+  if(streaming)s=holdIncomplete(s,put);
 
   /* 5. Balance emphasis on finished replies. */
   if(!streaming)s=balanceEmphasis(s);
@@ -256,9 +343,8 @@ function atBottom(){return(window.innerHeight+window.pageYOffset)>=(document.bod
 function addMessage(role,md){
   var e=document.getElementById('empty');if(e)e.parentNode.removeChild(e);
   var idx=sources.length;sources.push(md);var div=document.createElement('div');div.className='msg '+role;
-  div.innerHTML='<div class="role">'+(role==='user'?'You':'Local model')+'</div><div class="copybar"><button class="cbtn" aria-label="Copy as text" data-ctext="'+idx+'"></button><button class="cbtn" aria-label="Copy markdown" data-craw="'+idx+'"></button></div><div class="body"></div>';
+  div.innerHTML='<div class="role">'+(role==='user'?'You':'Local model')+'</div><div class="copybar"><button class="cbtn" aria-label="Copy message" data-ctext="'+idx+'"></button></div><div class="body"></div>';
   var ct=div.querySelector('[data-ctext]');ct.innerHTML=ICON_COPY;ct.onclick=function(){copy(plainText(sources[idx]),ct)};
-  var cr=div.querySelector('[data-craw]');cr.innerHTML=ICON_RAW;cr.onclick=function(){copy(sources[idx],cr)};
   fill(div.querySelector('.body'),md,role==='assistant'&&!String(md).trim());chat.appendChild(div);window.scrollTo(0,document.body.scrollHeight);
 }
 var pendingFrame=null;
@@ -268,5 +354,5 @@ function updateLast(md){
 }
 function finishLast(){var idx=sources.length-1;if(idx<0)return;var nodes=chat.querySelectorAll('.msg');if(!nodes.length)return;fill(nodes[nodes.length-1].querySelector('.body'),sources[idx],false);window.scrollTo(0,document.body.scrollHeight)}
 function scrollToEnd(){window.scrollTo(0,document.body.scrollHeight)}
-function selfTest(){addMessage('assistant','Inline $E=mc^2$ and a fraction $\\frac{1}{2}$.\n\nDisplay:\n\n$$x=\\frac{-b\\pm\\sqrt{b^2-4ac}}{2a}$$\n\nBracket form:\n\n\\[\\int_0^1 x^2\\,dx=\\frac{1}{3}\\]\n\nCases:\n\n$$\\begin{cases} x & x\\ge 0 \\\\ -x & x<0 \\end{cases}$$\n\nCode must stay literal:\n\n```python\nprint("$x^2$ stays text")\n```\n\nShort output card:\n\n```whatsapp\nHey! Just wanted to follow up on our conversation. Let me know if you need anything.\n```\n\nLong artifact card (should clamp):\n\n```plan\nDay 1: Set up the project and read the brief.\nDay 2: Draft the outline and gather references.\nDay 3: Write the first section.\nDay 4: Write the second section.\nDay 5: Write the third section.\nDay 6: Review and edit for clarity.\nDay 7: Add examples and figures.\nDay 8: Proofread the whole document.\nDay 9: Get feedback from a reviewer.\nDay 10: Apply the feedback.\nDay 11: Final formatting pass.\nDay 12: Export and share.\nDay 13: Collect comments.\nDay 14: Ship the final version.\n```\n\nA price such as $5 is not maths.\n\nDangling marker test: **this bold never closes')}
+function selfTest(){addMessage('assistant','Inline $E=mc^2$ and a fraction $\\frac{1}{2}$.\n\nDisplay:\n\n$$x=\\frac{-b\\pm\\sqrt{b^2-4ac}}{2a}$$\n\nBracket form:\n\n\\[\\int_0^1 x^2\\,dx=\\frac{1}{3}\\]\n\nCases:\n\n$$\\begin{cases} x & x\\ge 0 \\\\ -x & x<0 \\end{cases}$$\n\nFull-reply LaTeX wrap (should render as maths, not monospace):\n\n```latex\n\\tan(15^\\circ)=\\tan(45^\\circ-30^\\circ)=\\frac{1-\\tfrac{1}{\\sqrt{3}}}{1+\\tfrac{1}{\\sqrt{3}}}=2-\\sqrt{3}\n```\n\nFull-reply Markdown wrap (should render with **bold** and lists, not monospace):\n\n```markdown\n1. **Rewrite** the angle as a difference.\n2. **Apply** the tangent-of-difference identity.\n3. Simplify to get $2-\\sqrt{3}$.\n```\n\nCode must stay literal:\n\n```python\nprint("$x^2$ stays text")\n```\n\nShort output card:\n\n```whatsapp\nHey! Just wanted to follow up on our conversation. Let me know if you need anything.\n```\n\nLong artifact card (should clamp):\n\n```plan\nDay 1: Set up the project and read the brief.\nDay 2: Draft the outline and gather references.\nDay 3: Write the first section.\nDay 4: Write the second section.\nDay 5: Write the third section.\nDay 6: Review and edit for clarity.\nDay 7: Add examples and figures.\nDay 8: Proofread the whole document.\nDay 9: Get feedback from a reviewer.\nDay 10: Apply the feedback.\nDay 11: Final formatting pass.\nDay 12: Export and share.\nDay 13: Collect comments.\nDay 14: Ship the final version.\n```\n\nA price such as $5 is not maths.\n\nDangling marker test: **this bold never closes')}
 </script></body></html>

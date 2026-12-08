@@ -11,8 +11,11 @@ ABIS=("$@")
 echo "Verifying $APK"
 LISTING="$(unzip -l "$APK")"
 
+# Do not pipe the listing into grep -q while pipefail is enabled. grep exits
+# as soon as it finds a match, which can SIGPIPE the writer and report a false
+# failure even though the requested APK entry exists.
 require() {
-  echo "$LISTING" | grep -q "$1" || { echo "ERROR: $APK is missing $1" >&2; exit 1; }
+  grep -q "$1" <<<"$LISTING" || { echo "ERROR: $APK is missing $1" >&2; exit 1; }
   echo "  ok  $1"
 }
 
@@ -27,7 +30,7 @@ require "assets/purify.min.js"
 
 # KaTeX draws nothing legible without its own fonts, and a missing font file
 # looks like a rendering bug rather than a packaging one.
-FONTS="$(echo "$LISTING" | grep -c 'assets/katex/fonts/.*\.woff2' || true)"
+FONTS="$(grep -c 'assets/katex/fonts/.*\.woff2' <<<"$LISTING" || true)"
 [ "$FONTS" -ge 10 ] || { echo "ERROR: only $FONTS KaTeX fonts packaged" >&2; exit 1; }
 echo "  ok  ${FONTS} KaTeX fonts"
 
@@ -55,7 +58,7 @@ READELF="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readel
 for abi in "${ABIS[@]}"; do
   unzip -p "$APK" "lib/${abi}/libllamajni.so" > "/tmp/libllamajni-${abi}.so"
   if "$READELF" -d "/tmp/libllamajni-${abi}.so" | grep -q 'libc++_shared.so'; then
-    echo "$LISTING" | grep -q "lib/${abi}/libc++_shared.so" || {
+    grep -q "lib/${abi}/libc++_shared.so" <<<"$LISTING" || {
       echo "ERROR: ${abi} needs libc++_shared.so but it is not packaged" >&2; exit 1; }
   fi
   echo "  ok  ${abi} linker dependencies"

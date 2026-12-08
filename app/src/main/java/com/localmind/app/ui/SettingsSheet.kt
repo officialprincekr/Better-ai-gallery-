@@ -11,6 +11,7 @@ import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.widget.SwitchCompat
 import com.localmind.app.engine.SamplingPreset
 import com.localmind.app.engine.SamplingSettings
 import com.localmind.app.settings.GenerationSettingsStore
@@ -20,8 +21,9 @@ import kotlin.math.roundToInt
 /**
  * The generation settings screen, built in code so it needs no layout file and
  * stays self-contained. Shows the four presets plus a Custom option, a stepper
- * (minus / value / plus) for each sampling number, a system prompt box and a
- * Reset button that returns to Auto without closing the dialog.
+ * (minus / value / plus) for each sampling number, the personalisation switch
+ * with its instruction box, and a Reset button that returns to Auto without
+ * closing the dialog.
  *
  * Editing any number switches the selection to Custom. Applying stores the
  * result and hands the settings back; it never reloads the model.
@@ -130,10 +132,34 @@ object SettingsSheet {
         root.addView(stepperRow("rep", "Repeat penalty", 1f, 1.5f, 0.01f, 2, working.repeatPenalty))
         root.addView(stepperRow("max", "Max reply tokens", 128f, 4096f, 128f, 0, working.maxTokens.toFloat()))
 
-        root.addView(label("System prompt (optional)"))
+        // ---- personalisation --------------------------------------------------
+        // The switch decides whether the instructions reach the model; the box
+        // always holds the user's words, so turning it off never erases them.
+        root.addView(label("Personalisation"))
+
+        val personaSwitch = SwitchCompat(context).apply {
+            text = "Personalized intelligence"
+            setTextColor(onSurface)
+            textSize = 14f
+            isChecked = store.personaEnabled
+        }
+        root.addView(personaSwitch)
+
+        val personaHint = TextView(context).apply {
+            text = "Standing instructions sent with every message in every chat, " +
+                "such as how to answer or which language to use."
+            setTextColor(muted)
+            textSize = 12f
+            setPadding(0, dp(context, 2), 0, dp(context, 6))
+        }
+        root.addView(personaHint)
+
         val systemBox = EditText(context).apply {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
-            setText(store.systemPrompt)
+            // The user's own words, not the resolved prompt: reading the resolved
+            // value would show an empty box whenever the switch is off, and Apply
+            // would then save that emptiness over the text.
+            setText(store.systemPromptText)
             hint = "e.g. Answer briefly and factually."
             setTextColor(onSurface)
             setHintTextColor(muted)
@@ -141,6 +167,13 @@ object SettingsSheet {
             minLines = 2
         }
         root.addView(systemBox)
+
+        fun renderPersonaState(on: Boolean) {
+            systemBox.isEnabled = on
+            systemBox.alpha = if (on) 1f else 0.45f
+        }
+        renderPersonaState(personaSwitch.isChecked)
+        personaSwitch.setOnCheckedChangeListener { _, checked -> renderPersonaState(checked) }
 
         // Apply a preset's numbers to every stepper.
         fun applyPreset(s: SamplingSettings) {
@@ -187,16 +220,21 @@ object SettingsSheet {
                 val selected = presetSpinner.selectedItemPosition
                 if (selected < presets.size) store.selectPreset(presets[selected])
                 else store.saveCustom(result)
-                store.systemPrompt = systemBox.text.toString()
+                // Text first, then the switch, so the caller reads a settled store.
+                store.systemPromptText = systemBox.text.toString()
+                store.personaEnabled = personaSwitch.isChecked
+                // The resolved prompt, so a caller warning about templates with no
+                // system role stays quiet while personalisation is off.
                 onApply(result, store.systemPrompt)
                 dialog.dismiss()
             }
-            // Reset returns to Auto and refreshes the rows, staying open.
+            // Reset returns the sampling numbers to Auto and refreshes the rows,
+            // staying open. Personalisation is left alone on purpose: it is the
+            // user's writing, and losing it to a sampling reset would surprise.
             dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener {
                 store.reset()
                 presetSpinner.setSelection(presets.indexOf(SamplingPreset.DEFAULT))
                 applyPreset(SamplingPreset.DEFAULT.settings)
-                systemBox.setText("")
             }
         }
         dialog.show()

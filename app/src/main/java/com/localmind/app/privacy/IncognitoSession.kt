@@ -29,6 +29,24 @@ class IncognitoSession {
     fun publicIndexes(turnCount: Int): List<Int> =
         (0 until turnCount).filterNot(::isPrivate)
 
+    /**
+     * Forgets marks for turns that no longer exist.
+     *
+     * Editing or regenerating removes the tail of the conversation. Marks are
+     * held by position, so a stale index would later point at whatever new
+     * turn took that slot and could withhold a public turn from disk, or, far
+     * worse, let a private slot be reused by a turn that then looks public.
+     * Truncating at the same moment the turns are dropped keeps the marks and
+     * the transcript describing the same conversation.
+     */
+    fun truncate(turnCount: Int) {
+        if (turnCount <= 0) {
+            privateTurnIndexes.clear()
+            return
+        }
+        privateTurnIndexes.removeAll { it >= turnCount }
+    }
+
     fun reset() {
         enabled = false
         privateTurnIndexes.clear()

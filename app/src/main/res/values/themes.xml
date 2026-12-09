@@ -14,5 +14,31 @@
         <item name="android:windowLightStatusBar">false</item>
         <item name="android:windowLightNavigationBar">false</item>
         <item name="android:windowActionModeOverlay">true</item>
+        <!--
+          Every AlertDialog in the app resolves this attribute, so setting it
+          here themes the message menu, the drawer long-press menu, rename,
+          delete and the diagnostics report at once. Doing it per call site
+          would eventually miss one.
+        -->
+        <item name="alertDialogTheme">@style/Theme.LocalMind.Dialog</item>
+    </style>
+
+    <!--
+      Dialogs on the app's own surface rather than the default grey card, which
+      looked detached from an otherwise near-black UI. Only long-standing
+      attributes are set, so this does not depend on a particular Material
+      library version.
+    -->
+    <style name="Theme.LocalMind.Dialog" parent="Theme.Material3.Dark.Dialog.Alert">
+        <item name="colorPrimary">@color/brand</item>
+        <item name="colorOnPrimary">@color/brand_on</item>
+        <item name="colorSurface">@color/surface_container</item>
+        <item name="colorOnSurface">@color/on_surface</item>
+        <item name="colorOnSurfaceVariant">@color/on_surface_variant</item>
+        <item name="android:colorBackground">@color/surface_container</item>
+        <item name="android:windowBackground">@drawable/bg_dialog</item>
+        <item name="android:textColorPrimary">@color/on_surface</item>
+        <item name="android:textColorSecondary">@color/on_surface_variant</item>
+        <item name="android:textColorAlertDialogListItem">@color/on_surface</item>
     </style>
 </resources>

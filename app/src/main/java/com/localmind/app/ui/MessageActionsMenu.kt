@@ -72,7 +72,9 @@ object MessageActionsMenu {
                 return row
             }
         }
-        AlertDialog.Builder(context, R.style.LocalMindDialog)
+        // Theme.LocalMind.Dialog is the style declared in themes.xml; Kotlin
+        // addresses a dotted style name with underscores.
+        AlertDialog.Builder(context, R.style.Theme_LocalMind_Dialog)
             .setAdapter(adapter) { _, which -> onAction(actions[which]) }
             .setNegativeButton("Cancel", null)
             .show()

@@ -65,7 +65,7 @@ object MessageActionsMenu {
         ) {
             override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
                 val row = LayoutInflater.from(context)
-                    .inflate(R.layout.row_message_action, parent, false)
+                    .inflate(R.layout.item_action, parent, false)
                 val item = actions[position]
                 row.findViewById<ImageView>(R.id.actionIcon).setImageResource(item.icon)
                 row.findViewById<TextView>(R.id.actionLabel).text = item.label

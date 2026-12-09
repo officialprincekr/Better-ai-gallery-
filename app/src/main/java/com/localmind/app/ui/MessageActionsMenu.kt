@@ -16,6 +16,8 @@ enum class MessageAction(val label: String, val icon: Int) {
     EDIT("Edit and send again", R.drawable.ic_edit),
     REGENERATE("Regenerate this reply", R.drawable.ic_refresh),
     SHARE_REPLY("Share this reply", R.drawable.ic_share),
+    READ_ALOUD("Read aloud", R.drawable.ic_volume),
+    STOP_READING("Stop reading", R.drawable.ic_volume_off),
 
     /**
      * Kept defined but no longer offered: sharing the prompt together with the
@@ -36,39 +38,43 @@ enum class MessageAction(val label: String, val icon: Int) {
  */
 object MessageActionsMenu {
 
-    fun actionsFor(role: String): List<MessageAction> = if (role == "user") {
-        listOf(MessageAction.COPY, MessageAction.EDIT, MessageAction.SHARE_CHAT)
-    } else {
-        listOf(
+    fun actionsFor(role: String, isSpeaking: Boolean): List<MessageAction> = when (role) {
+        "user" -> listOf(
+            MessageAction.COPY,
+            MessageAction.EDIT,
+            MessageAction.SHARE_CHAT,
+        )
+        else -> listOf(
             MessageAction.COPY,
             MessageAction.REGENERATE,
+            if (isSpeaking) MessageAction.STOP_READING else MessageAction.READ_ALOUD,
             MessageAction.SHARE_REPLY,
             MessageAction.SHARE_CHAT,
         )
     }
 
-    fun show(context: Context, role: String, onPick: (MessageAction) -> Unit) {
-        val actions = actionsFor(role)
-        AlertDialog.Builder(context)
-            .setTitle(if (role == "user") "Your message" else "Model reply")
-            .setAdapter(IconActionAdapter(context, actions)) { _, which -> onPick(actions[which]) }
+    fun show(
+        context: Context,
+        role: String,
+        isSpeaking: Boolean,
+        onAction: (MessageAction) -> Unit,
+    ) {
+        val actions = actionsFor(role, isSpeaking)
+        val adapter = object : ArrayAdapter<MessageAction>(
+            context, android.R.layout.simple_list_item_1, actions
+        ) {
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val row = LayoutInflater.from(context)
+                    .inflate(R.layout.row_message_action, parent, false)
+                val item = actions[position]
+                row.findViewById<ImageView>(R.id.actionIcon).setImageResource(item.icon)
+                row.findViewById<TextView>(R.id.actionLabel).text = item.label
+                return row
+            }
+        }
+        AlertDialog.Builder(context, R.style.LocalMindDialog)
+            .setAdapter(adapter) { _, which -> onAction(actions[which]) }
             .setNegativeButton("Cancel", null)
             .show()
-    }
-
-    /** Rows of icon plus label, so the menu reads at a glance. */
-    private class IconActionAdapter(
-        context: Context,
-        private val actions: List<MessageAction>,
-    ) : ArrayAdapter<MessageAction>(context, R.layout.item_action, actions) {
-
-        override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-            val row = convertView
-                ?: LayoutInflater.from(context).inflate(R.layout.item_action, parent, false)
-            val action = actions[position]
-            row.findViewById<ImageView>(R.id.actionIcon).setImageResource(action.icon)
-            row.findViewById<TextView>(R.id.actionLabel).text = action.label
-            return row
-        }
     }
 }

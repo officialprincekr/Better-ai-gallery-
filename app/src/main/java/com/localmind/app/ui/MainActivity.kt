@@ -22,6 +22,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -50,6 +51,10 @@ import com.localmind.app.history.ChatRepository
 import com.localmind.app.history.ChatSession
 import com.localmind.app.privacy.IncognitoSession
 import com.localmind.app.settings.GenerationSettingsStore
+import com.localmind.app.chat.ContextMeter
+import com.localmind.app.chat.TranscriptEditor
+import com.localmind.app.history.ChatPinStore
+import com.localmind.app.share.ShareHelper
 import com.localmind.app.workspace.Workspace
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -109,6 +114,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var settingsStore: GenerationSettingsStore
     private lateinit var chats: ChatRepository
     private val incognito = IncognitoSession()
+    private val pins by lazy { ChatPinStore(this) }
     private var workspace = Workspace.DEFAULT
 
     private var modelPath: String? = null
@@ -120,6 +126,12 @@ class MainActivity : AppCompatActivity() {
     /** Identity of the chat being written to, so edits update rather than duplicate. */
     private var currentChatId: String? = null
     private var currentChatTitle: String = "New chat"
+
+    /** Set while a user message is being edited; cleared when the edit is sent or cancelled. */
+    private var editingIndex: Int? = null
+
+    /** Context window of the loaded model, 0 when none is loaded. */
+    private var loadedContext = 0
 
     /** Turns replayed into the renderer once the page reports it is ready. */
     private var pendingTranscript: List<Turn> = emptyList()
@@ -170,6 +182,7 @@ class MainActivity : AppCompatActivity() {
         setupDrawer()
         setGeneratingUi(false)
         updateIncognitoUi()
+        updateContextMeter()
 
         b.modelCard.setOnClickListener { showDiagnostics() }
         b.btnImport.setOnClickListener { closeDrawer(); picker.launch(arrayOf("*/*")) }
@@ -180,6 +193,15 @@ class MainActivity : AppCompatActivity() {
         b.etInput.setOnEditorActionListener { _, actionId, _ ->
             if (actionId == EditorInfo.IME_ACTION_SEND) { onSend(); true } else false
         }
+        // Clearing the composer while editing cancels the edit, so a later
+        // ordinary message is never mistaken for a rewrite of an old turn.
+        b.etInput.addTextChangedListener(object : TextWatcher {
+            override fun afterTextChanged(s: Editable?) {
+                if (s.isNullOrEmpty() && editingIndex != null) editingIndex = null
+            }
+            override fun beforeTextChanged(s: CharSequence?, a: Int, c: Int, d: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, a: Int, c: Int, d: Int) = Unit
+        })
         // Focusing the field must bring the newest message and the composer into
         // view together, not just open the keyboard over them.
         b.etInput.setOnFocusChangeListener { _, hasFocus ->
@@ -250,11 +272,12 @@ class MainActivity : AppCompatActivity() {
      *
      * The list is always derived from ChatRepository.search, so the search box
      * and the list can never drift apart. Incognito turns were filtered out
-     * before they were saved, so nothing private can surface here.
+     * before they were saved, so nothing private can surface here. Pinned
+     * chats are listed first; the order inside each group is unchanged.
      */
     private fun refreshHistory(query: String = b.etHistorySearch.text?.toString().orEmpty()) {
         b.historyList.removeAllViews()
-        val sessions = chats.search(query)
+        val sessions = pins.sortPinnedFirst(chats.search(query)) { it.id }
         if (sessions.isEmpty()) {
             b.historyList.addView(TextView(this).apply {
                 text = if (query.isBlank()) {
@@ -282,12 +305,12 @@ class MainActivity : AppCompatActivity() {
                 openChat(session)
             }
             setOnLongClickListener {
-                confirmDeleteChat(session)
+                showChatActions(session)
                 true
             }
         }
         row.addView(TextView(this).apply {
-            text = session.title
+            text = (if (pins.isPinned(session.id)) "📌  " else "") + session.title
             setTextColor(ContextCompat.getColor(this@MainActivity, R.color.on_surface))
             textSize = 15f
             maxLines = 1
@@ -300,12 +323,55 @@ class MainActivity : AppCompatActivity() {
         return row
     }
 
+    /** Long-press on a drawer row: rename, pin or unpin, delete. */
+    private fun showChatActions(session: ChatSession) {
+        val pinLabel = if (pins.isPinned(session.id)) "Unpin" else "Pin to top"
+        val actions = arrayOf("Rename", pinLabel, "Delete")
+        AlertDialog.Builder(this)
+            .setTitle(session.title)
+            .setItems(actions) { _, which ->
+                when (which) {
+                    0 -> renameChat(session)
+                    1 -> {
+                        pins.setPinned(session.id, !pins.isPinned(session.id))
+                        refreshHistory()
+                    }
+                    else -> confirmDeleteChat(session)
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun renameChat(session: ChatSession) {
+        val input = EditText(this).apply {
+            setText(session.title)
+            setSelection(session.title.length)
+            setSingleLine(true)
+            setPadding(dp(20), dp(12), dp(20), dp(12))
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Rename chat")
+            .setView(input)
+            .setPositiveButton("Save") { _, _ ->
+                val title = input.text.toString().trim()
+                if (title.isNotEmpty()) {
+                    chats.save(session.copy(title = title, updatedAt = System.currentTimeMillis()))
+                    if (currentChatId == session.id) currentChatTitle = title
+                    refreshHistory()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
     private fun confirmDeleteChat(session: ChatSession) {
         AlertDialog.Builder(this)
             .setTitle("Delete this chat?")
             .setMessage("\"${session.title}\" will be removed from this device.")
             .setPositiveButton("Delete") { _, _ ->
                 chats.delete(session.id)
+                pins.forget(session.id)
                 // Deleting the open chat must not leave the screen writing back
                 // into a record that no longer exists.
                 if (currentChatId == session.id) currentChatId = null
@@ -355,6 +421,7 @@ class MainActivity : AppCompatActivity() {
             if (systemPrompt.isNotBlank() && engine.isLoaded && !engine.supportsSystemRole) {
                 toast("This model's chat template has no system role, so the system prompt is ignored.")
             }
+            updateContextMeter()
         }
     }
 
@@ -389,8 +456,10 @@ class MainActivity : AppCompatActivity() {
         updateIncognitoUi()
         currentChatId = null
         currentChatTitle = "New chat"
+        editingIndex = null
         resetTranscript(emptyList())
         refreshHistory()
+        updateContextMeter()
     }
 
     private fun openChat(session: ChatSession) {
@@ -402,8 +471,10 @@ class MainActivity : AppCompatActivity() {
         updateIncognitoUi()
         currentChatId = session.id
         currentChatTitle = session.title
+        editingIndex = null
         resetTranscript(history.toList())
         refreshHistory()
+        updateContextMeter()
     }
 
     /**
@@ -420,6 +491,28 @@ class MainActivity : AppCompatActivity() {
         if (keep.isEmpty()) return
         val id = currentChatId ?: ChatSession().id.also { currentChatId = it }
         chats.save(ChatSession(id = id, title = currentChatTitle, messages = keep))
+    }
+
+    /**
+     * Rewrites the saved copy after edit or regenerate removed turns.
+     *
+     * saveChat only ever adds, so without this a dropped reply would come back
+     * the next time the chat is opened. If nothing public is left the saved
+     * record is removed, so an old prompt cannot linger in the drawer.
+     */
+    private fun persistTranscriptRewrite() {
+        val id = currentChatId ?: return
+        val keep = incognito.publicIndexes(history.size)
+            .mapNotNull { history.getOrNull(it) }
+            .map { ChatMessage(it.role, it.content) }
+        if (keep.isEmpty()) {
+            chats.delete(id)
+            pins.forget(id)
+            currentChatId = null
+        } else {
+            chats.save(ChatSession(id = id, title = currentChatTitle, messages = keep))
+        }
+        refreshHistory()
     }
 
     /**
@@ -693,6 +786,7 @@ class MainActivity : AppCompatActivity() {
                 rendererReady = true
                 replayTranscript()
                 installScrollReporter()
+                installMessageActions()
             }
         }
         b.webChat.addJavascriptInterface(object {
@@ -710,6 +804,12 @@ class MainActivity : AppCompatActivity() {
                     b.btnScrollBottom.visibility = if (atBottom) View.GONE else View.VISIBLE
                 }
             }
+
+            /** Opens the per-message action sheet for the tapped message. */
+            @JavascriptInterface
+            fun messageActions(index: Int, role: String) {
+                runOnUiThread { showMessageActions(index, role) }
+            }
         }, "Android")
         b.webChat.loadUrl("file:///android_asset/chat.html")
     }
@@ -726,6 +826,42 @@ class MainActivity : AppCompatActivity() {
                 "function r(){if(window.Android&&window.Android.onScroll&&window.atBottom)" +
                 "window.Android.onScroll(atBottom());}" +
                 "window.addEventListener('scroll',r,{passive:true});r();})();",
+            null,
+        )
+    }
+
+    /**
+     * Turns each message's single icon into a compact actions button.
+     *
+     * Injected from Kotlin so chat.html, and with it KaTeX, output cards, code
+     * copy and manual text selection, stays untouched. The handler runs in the
+     * capture phase and only reacts to the message-level icon, never to the
+     * code-block or output-card copy buttons. A small observer gives messages
+     * added later the same icon. __lmTruncate drops trailing bubbles that are
+     * not part of the transcript, such as an empty reply.
+     */
+    private fun installMessageActions() {
+        b.webChat.evaluateJavascript(
+            "(function(){if(window.__lmActions)return;window.__lmActions=1;" +
+                "window.__lmTruncate=function(n){var a=document.querySelectorAll('#chat .msg');" +
+                "for(var i=a.length-1;i>=n;i--){a[i].parentNode.removeChild(a[i]);}" +
+                "if(window.sources&&sources.length>n){sources.length=n;}};" +
+                "function idx(m){var a=document.querySelectorAll('#chat .msg');" +
+                "for(var i=0;i<a.length;i++){if(a[i]===m)return i;}return -1;}" +
+                "function fix(){var bs=document.querySelectorAll('.copybar .cbtn');" +
+                "for(var j=0;j<bs.length;j++){if(bs[j].getAttribute('data-lm')!=='1'){" +
+                "bs[j].setAttribute('data-lm','1');bs[j].innerHTML='&#8942;';" +
+                "bs[j].style.fontSize='18px';bs[j].style.lineHeight='16px';" +
+                "bs[j].setAttribute('aria-label','Message actions');}}}" +
+                "fix();var c=document.getElementById('chat');" +
+                "if(c&&window.MutationObserver)new MutationObserver(fix).observe(c,{childList:true});" +
+                "document.addEventListener('click',function(e){" +
+                "if(!(window.Android&&window.Android.messageActions))return;" +
+                "var t=e.target;var b=t&&t.closest?t.closest('.copybar .cbtn'):null;if(!b)return;" +
+                "var m=b.closest('.msg');if(!m)return;" +
+                "e.preventDefault();e.stopImmediatePropagation();" +
+                "var role=m.classList.contains('user')?'user':'assistant';" +
+                "window.Android.messageActions(idx(m),role);},true);})();",
             null,
         )
     }
@@ -809,6 +945,8 @@ class MainActivity : AppCompatActivity() {
                 // A fresh handle starts with default sampling, so the user's
                 // stored preset is re-applied after every successful load.
                 if (r.ok) engine.setSampling(settingsStore.current())
+                loadedContext = if (r.ok) r.contextSize else 0
+                updateContextMeter()
 
                 b.btnImport.isEnabled = true
                 b.btnSend.isEnabled = r.ok
@@ -850,15 +988,74 @@ class MainActivity : AppCompatActivity() {
         if (genJob?.isActive == true) { toast(getString(R.string.still_answering)); return }
         if (!engine.isLoaded || loadMutex.isLocked) { toast(getString(R.string.model_not_ready)); return }
 
+        // Read before clearing the field: clearing it cancels an edit.
+        val edit = editingIndex
         b.etInput.setText("")
+        if (edit != null) {
+            applyEditedMessage(edit, text)
+            return
+        }
+
         // The turn is marked before it is appended, so a message typed while
         // incognito is on never reaches disk even though the model still sees it.
         incognito.markTurn(history.size)
-        history.add(Turn("user", text))
+        history.add(Turn(TranscriptEditor.ROLE_USER, text))
         if (currentChatTitle == "New chat") currentChatTitle = text
-        addMessage("user", text)
-        addMessage("assistant", "")
+        addMessage(TranscriptEditor.ROLE_USER, text)
+        updateContextMeter()
+        runGeneration()
+    }
 
+    /**
+     * Rewrites one user turn, drops the replies that answered the old text and
+     * answers again. The edited turn follows the current incognito setting.
+     */
+    private fun applyEditedMessage(index: Int, text: String) {
+        editingIndex = null
+        if (!TranscriptEditor.canEdit(history, index)) {
+            toast("That message can no longer be edited.")
+            return
+        }
+        val rewritten = TranscriptEditor.withEditedUserTurn(history, index, text)
+        history.clear()
+        history.addAll(rewritten)
+        incognito.truncate(index)
+        incognito.markTurn(index)
+        if (index == 0) currentChatTitle = text
+        resetTranscript(history.toList())
+        persistTranscriptRewrite()
+        updateContextMeter()
+        runGeneration()
+    }
+
+    /** Drops the chosen reply and everything after it, then answers again. */
+    private fun regenerateReply(index: Int) {
+        if (genJob?.isActive == true) { toast(getString(R.string.still_answering)); return }
+        if (!engine.isLoaded || loadMutex.isLocked) { toast(getString(R.string.model_not_ready)); return }
+        if (!TranscriptEditor.canRegenerate(history, index)) {
+            toast("That reply can no longer be regenerated.")
+            return
+        }
+        val trimmed = TranscriptEditor.forRegenerate(history, index)
+        history.clear()
+        history.addAll(trimmed)
+        incognito.truncate(history.size)
+        editingIndex = null
+        b.etInput.setText("")
+        resetTranscript(history.toList())
+        persistTranscriptRewrite()
+        updateContextMeter()
+        runGeneration()
+    }
+
+    /**
+     * The one generation path, shared by Send, Edit and Regenerate, so prompt
+     * building, streaming, stats and saving cannot drift apart. The engine
+     * reuses the common prefix of its KV cache, so a shortened history needs no
+     * native change.
+     */
+    private fun runGeneration() {
+        addMessage(TranscriptEditor.ROLE_ASSISTANT, "")
         val prompt = engine.formatPrompt(history, settingsStore.systemPrompt)
         val sb = StringBuilder()
         val started = SystemClock.elapsedRealtime()
@@ -884,11 +1081,17 @@ class MainActivity : AppCompatActivity() {
                 }
                 updateStats(started)
                 if (sb.isBlank()) {
-                    streamAssistant("_(no output, try a shorter question)_")
+                    // The empty bubble is not part of the transcript. Removing it
+                    // keeps on-screen positions equal to history positions, which
+                    // the message menu relies on.
+                    b.webChat.evaluateJavascript(
+                        "if(window.__lmTruncate)__lmTruncate(${history.size});", null)
+                    toast("No output. Try a shorter question.")
                 } else {
                     incognito.markTurn(history.size)
-                    history.add(Turn("assistant", sb.toString()))
+                    history.add(Turn(TranscriptEditor.ROLE_ASSISTANT, sb.toString()))
                     saveChat()
+                    updateContextMeter()
                 }
             } finally {
                 // Finalises any equation that was held back mid stream.
@@ -896,6 +1099,50 @@ class MainActivity : AppCompatActivity() {
                 setGeneratingUi(false)
             }
         }
+    }
+
+    /** The role is re-checked against the transcript; the page is never trusted. */
+    private fun showMessageActions(index: Int, claimedRole: String) {
+        if (index !in history.indices) return
+        val role = history[index].role
+        if (role != claimedRole) return
+        MessageActionsMenu.show(this, role) { action ->
+            when (action) {
+                MessageAction.COPY -> copyMessage(index)
+                MessageAction.EDIT -> beginEdit(index)
+                MessageAction.REGENERATE -> regenerateReply(index)
+                MessageAction.SHARE_REPLY ->
+                    ShareHelper.shareText(this, ShareHelper.reply(history, index), "Share reply")
+                MessageAction.SHARE_PAIR ->
+                    ShareHelper.shareText(this, ShareHelper.promptAndReply(history, index), "Share prompt and reply")
+                MessageAction.SHARE_CHAT ->
+                    ShareHelper.shareText(this, ShareHelper.wholeChat(history), "Share chat")
+            }
+        }
+    }
+
+    private fun copyMessage(index: Int) {
+        val text = history.getOrNull(index)?.content ?: return
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("localmind message", text))
+        toast(getString(R.string.copied))
+    }
+
+    private fun beginEdit(index: Int) {
+        if (genJob?.isActive == true) { toast(getString(R.string.still_answering)); return }
+        if (!TranscriptEditor.canEdit(history, index)) return
+        val text = history[index].content
+        b.etInput.setText(text)
+        b.etInput.setSelection(text.length)
+        // Set after setText: the composer watcher clears the edit on empty text.
+        editingIndex = index
+        b.etInput.requestFocus()
+        toast("Edit, then tap Send. Replies after this message will be replaced.")
+    }
+
+    private fun updateContextMeter() {
+        val used = ContextMeter.estimateTokens(history, settingsStore.systemPrompt)
+        b.tvContext.text = ContextMeter.label(used, loadedContext)
     }
 
     /**

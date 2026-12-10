@@ -10,7 +10,6 @@
     <string name="action_scroll_bottom">Scroll to latest message</string>
     <string name="model_card_placeholder">No model loaded. Choose a GGUF file to begin.</string>
     <string name="model_chip_placeholder">Choose model</string>
-    <string name="no_model_loaded">No model loaded</string>
     <string name="copying_model">Copying the model into app storage…</string>
     <string name="loading_model">Loading %1$s on %2$s…</string>
     <string name="load_failed_short">Did not load. Tap here for the full report.</string>
@@ -34,7 +33,6 @@
     <string name="no_saved_chats">No saved chats yet</string>
     <string name="drawer_open">Open navigation drawer</string>
     <string name="drawer_close">Close navigation drawer</string>
-    <string name="models_and_speech">Models &amp; speech</string>
 
     <string name="menu_new_chat">New chat</string>
     <string name="menu_history">History</string>

@@ -13,12 +13,6 @@ class ModelStore(private val context: Context) {
         (context.getExternalFilesDir("models") ?: File(context.filesDir, "models"))
             .apply { mkdirs() }
 
-    /**
-     * Public handle to the models directory, for screens that list or delete
-     * imported files (ModelStorageSheet). Same directory dir() uses internally.
-     */
-    fun modelsDir(): File = dir()
-
     sealed interface ImportResult {
         data class Success(val file: File) : ImportResult
         data class NotEnoughSpace(val needed: Long, val free: Long) : ImportResult

@@ -1,0 +1,47 @@
+name: Restore known-green app tree
+
+# One-shot repair. Restores app/ to 08a6daf (last green Branch APK, #67),
+# removes this file in the same commit, then starts a fresh Branch APK run.
+on:
+  push:
+    branches: ["fix/gallery-replica-modern-gguf"]
+    paths: [".github/workflows/restore-green.yml"]
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  restore:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: fix/gallery-replica-modern-gguf
+          fetch-depth: 0
+
+      - name: Restore app/ from 08a6daf
+        run: |
+          set -eu
+          GOOD=$(git rev-parse 08a6daf)
+          echo "Restoring app/ from $GOOD"
+          git checkout "$GOOD" -- app
+          git rm -f .github/workflows/restore-green.yml
+          echo "MainActivity.kt size after restore:"
+          wc -c app/src/main/java/com/localmind/app/ui/MainActivity.kt
+          git config user.name "officialprincekr"
+          git config user.email "abhaykumaradwaita1@gmail.com"
+          git commit -m "fix(build): restore app/ to last green state 08a6daf
+
+          3ca18dd truncated MainActivity.kt and every build from #68 to #75
+          failed. This puts app/ back exactly as it was at Build #67 (green).
+          Bundle A (edit, regenerate, share, context meter, pin, rename) and
+          the speech/skills module files are all part of that state.
+          Read-aloud, skill router and Models screen wiring will be re-added
+          later as small edits, without rewriting MainActivity."
+          git push origin HEAD:fix/gallery-replica-modern-gguf
+
+      - name: Start Branch APK on the restored tree
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run branch-apk.yml --ref fix/gallery-replica-modern-gguf --repo "${{ github.repository }}"

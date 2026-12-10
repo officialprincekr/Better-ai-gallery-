@@ -39,6 +39,7 @@ import androidx.core.view.updatePadding
 import androidx.drawerlayout.widget.DrawerLayout
 import androidx.lifecycle.lifecycleScope
 import com.localmind.app.BuildConfig
+import com.localmind.app.attach.FileAttach
 import com.localmind.app.R
 import com.localmind.app.databinding.ActivityMainBinding
 import com.localmind.app.engine.Accelerator
@@ -151,6 +152,10 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.OpenDocument()
     ) { uri -> uri?.let { importModel(it) } }
 
+    private val filePicker = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri -> uri?.let { attachTextFile(it) } }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // Edge to edge only where IME insets are actually reported. Below API 30
@@ -190,6 +195,10 @@ class MainActivity : AppCompatActivity() {
 
         b.modelCard.setOnClickListener { showDiagnostics() }
         b.btnImport.setOnClickListener { closeDrawer(); picker.launch(arrayOf("*/*")) }
+        b.btnAttach.setOnClickListener {
+            closeDrawer()
+            filePicker.launch(arrayOf("text/*", "application/json", "application/xml", "application/javascript", "application/x-sh", "application/x-yaml"))
+        }
         b.btnSend.setOnClickListener { onSend() }
         b.btnStop.setOnClickListener { engine.stop() }
         b.btnScrollBottom.visibility = View.GONE
@@ -1003,6 +1012,25 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ------------------------------------------------------------- chat
+
+    /** Inserts a small text/code file into the composer for the next prompt. */
+    private fun attachTextFile(uri: Uri) {
+        when (val result = FileAttach.read(this, uri)) {
+            is FileAttach.Result.Success -> {
+                val a = result.attachment
+                val current = b.etInput.text?.toString().orEmpty()
+                val header = "Attached file: ${a.name} (${fmt(a.bytes)})${if (a.truncated) " — truncated" else ""}"
+                val block = "\n\n---\n$header\n```text\n${a.content}\n```\n---\n"
+                b.etInput.setText((current + block).trimStart())
+                b.etInput.setSelection(b.etInput.text?.length ?: 0)
+                toast(getString(R.string.attached_toast, a.name))
+            }
+            is FileAttach.Result.TooLarge -> toast(getString(R.string.attach_too_large, result.limit / 1024))
+            is FileAttach.Result.Unsupported -> toast(getString(R.string.attach_unsupported))
+            is FileAttach.Result.Failed -> toast(getString(R.string.attach_failed, result.reason))
+        }
+    }
+
 
     private var loadSeconds = 0.0
     private var lastFirstTokenSeconds = 0.0

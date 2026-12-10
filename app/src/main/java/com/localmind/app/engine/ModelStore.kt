@@ -9,6 +9,9 @@ import java.io.File
 /** Copies imported GGUF files into app storage and remembers the last one. */
 class ModelStore(private val context: Context) {
 
+    /** Folder holding imported models, for the storage screen. */
+    fun modelsDir(): File = dir()
+
     private fun dir(): File =
         (context.getExternalFilesDir("models") ?: File(context.filesDir, "models"))
             .apply { mkdirs() }

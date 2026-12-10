@@ -44,4 +44,6 @@
     <string name="incognito_off">Incognito off. New messages are saved again.</string>
     <string name="settings_applied">Settings applied to the next reply</string>
     <string name="sections_title">Workspaces</string>
+    <string name="no_model_loaded">No model loaded</string>
+    <string name="models_and_speech">Models &amp; speech</string>
 </resources>

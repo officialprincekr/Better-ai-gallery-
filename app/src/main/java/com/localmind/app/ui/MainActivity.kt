@@ -55,6 +55,9 @@ import com.localmind.app.chat.ContextMeter
 import com.localmind.app.chat.TranscriptEditor
 import com.localmind.app.history.ChatPinStore
 import com.localmind.app.share.ShareHelper
+import com.localmind.app.skills.SkillRouter
+import com.localmind.app.speech.MathToSpeech
+import com.localmind.app.speech.ReadAloud
 import com.localmind.app.workspace.Workspace
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -115,6 +118,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var chats: ChatRepository
     private val incognito = IncognitoSession()
     private val pins by lazy { ChatPinStore(this) }
+    private val speech by lazy { ReadAloud(this) }
     private var workspace = Workspace.DEFAULT
 
     private var modelPath: String? = null
@@ -228,6 +232,22 @@ class MainActivity : AppCompatActivity() {
         b.btnIncognito.setOnClickListener { toggleIncognito(!incognito.enabled) }
         b.btnNewChat.setOnClickListener { closeDrawer(); startNewChat() }
         b.btnSettings.setOnClickListener { closeDrawer(); showSettings() }
+        b.btnModels.setOnClickListener {
+            closeDrawer()
+            ModelStorageSheet.show(
+                activity = this,
+                modelsDir = store.modelsDir(),
+                currentModelPath = modelPath,
+                speech = speech,
+                onDeleted = { deleted ->
+                    if (deleted.absolutePath == modelPath) {
+                        engine.unload()
+                        modelPath = null
+                        b.tvModel.text = getString(R.string.no_model_loaded)
+                    }
+                },
+            )
+        }
 
         b.etHistorySearch.addTextChangedListener(object : TextWatcher {
             override fun afterTextChanged(s: Editable?) = refreshHistory(s?.toString().orEmpty())
@@ -543,6 +563,24 @@ class MainActivity : AppCompatActivity() {
      * cleared once the call returns, so finding it means the previous attempt
      * died rather than failed.
      */
+    /** Speaks a reply after turning its Markdown and LaTeX into words. */
+    @Suppress("unused")
+    private fun readMessageAloud(text: String) {
+        speech.speak(MathToSpeech.speakable(text))
+    }
+
+    /**
+     * The system prompt for one turn: the user's own instructions, plus at
+     * most one short routed line asking for paste-ready content inside a
+     * fenced block. No second model, no network, no permission.
+     */
+    private fun buildSystemPrompt(question: String): String =
+        SkillRouter.systemPromptFor(
+            question = question,
+            userPrompt = settingsStore.systemPromptText,
+            enabled = settingsStore.personaEnabled,
+        )
+
     private fun restoreLastModel() {
         val last = store.lastModel() ?: return
         val died = prefs.getString(KEY_LOADING, null)
@@ -1056,7 +1094,7 @@ class MainActivity : AppCompatActivity() {
      */
     private fun runGeneration() {
         addMessage(TranscriptEditor.ROLE_ASSISTANT, "")
-        val prompt = engine.formatPrompt(history, settingsStore.systemPrompt)
+        val prompt = engine.formatPrompt(history, buildSystemPrompt(history.lastOrNull { it.role == "user" }?.content ?: ""))
         val sb = StringBuilder()
         val started = SystemClock.elapsedRealtime()
         lastFirstTokenSeconds = 0.0
@@ -1321,6 +1359,7 @@ class MainActivity : AppCompatActivity() {
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
 
     override fun onDestroy() {
+        speech.shutdown()
         engine.stop()
         if (genJob?.isActive != true) engine.unload()
         super.onDestroy()

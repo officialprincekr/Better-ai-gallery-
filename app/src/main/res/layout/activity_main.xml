@@ -364,6 +364,16 @@
                         android:gravity="start|center_vertical"
                         android:text="@string/menu_settings"
                         app:icon="@drawable/ic_settings" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btnModels"
+                        style="@style/Widget.Material3.Button.TextButton"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:gravity="start|center_vertical"
+                        android:text="@string/models_and_speech"
+                        app:icon="@drawable/ic_settings" />
                 </LinearLayout>
             </ScrollView>
         </LinearLayout>

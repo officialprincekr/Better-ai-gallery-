@@ -46,4 +46,10 @@
     <string name="sections_title">Workspaces</string>
     <string name="no_model_loaded">No model loaded</string>
     <string name="models_and_speech">Models &amp; speech</string>
+
+    <string name="menu_attach_file">Attach text/code file</string>
+    <string name="attach_too_large">File too large (max %1$d KB of text)</string>
+    <string name="attach_unsupported">Only text/code files are supported here</string>
+    <string name="attach_failed">Could not read file: %1$s</string>
+    <string name="attached_toast">Attached %1$s</string>
 </resources>

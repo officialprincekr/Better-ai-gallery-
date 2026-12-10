@@ -337,6 +337,16 @@
                         android:text="@string/action_choose_model"
                         app:icon="@drawable/ic_folder" />
 
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btnAttach"
+                        style="@style/Widget.Material3.Button.TextButton"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="4dp"
+                        android:gravity="start|center_vertical"
+                        android:text="@string/menu_attach_file"
+                        app:icon="@drawable/ic_folder" />
+
                     <TextView
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"

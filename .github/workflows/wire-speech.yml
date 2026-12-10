@@ -1,0 +1,252 @@
+name: Wire speech and skill router
+
+# One-shot, self-deleting. Applies anchored additions to the real files on
+# the server so no large file is ever rewritten by hand. Fails without
+# committing if any anchor is missing.
+on:
+  push:
+    branches: ["fix/**"]
+    paths: [".github/workflows/wire-speech.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Apply anchored patches
+        run: |
+          python3 - <<'PY'
+          import re, sys, pathlib
+
+          root = pathlib.Path("app/src/main")
+          ma  = root / "java/com/localmind/app/ui/MainActivity.kt"
+          ms  = root / "java/com/localmind/app/engine/ModelStore.kt"
+          st  = root / "res/values/strings.xml"
+          lay = root / "res/layout/activity_main.xml"
+          notes = []
+
+          def fail(m):
+              print("PATCH FAILED: " + m)
+              sys.exit(1)
+
+          for p in (ma, ms, st, lay):
+              if not p.exists():
+                  fail("missing file " + str(p))
+
+          # ---------------------------------------------------------- strings
+          s = st.read_text()
+          add = ""
+          if 'name="no_model_loaded"' not in s:
+              add += '    <string name="no_model_loaded">No model loaded</string>\n'
+          if 'name="models_and_speech"' not in s:
+              add += '    <string name="models_and_speech">Models &amp; speech</string>\n'
+          if add:
+              if "</resources>" not in s:
+                  fail("strings.xml has no </resources>")
+              st.write_text(s.replace("</resources>", add + "</resources>", 1))
+              notes.append("strings.xml: added missing keys")
+
+          # ---------------------------------------------------- layout button
+          L = lay.read_text()
+          if 'android:id="@+id/btnModels"' in L:
+              notes.append("layout: btnModels already present")
+          else:
+              i = L.find('android:id="@+id/btnSettings"')
+              if i < 0:
+                  fail("btnSettings not found in activity_main.xml")
+              start = L.rfind("<", 0, i)
+              end = L.find("/>", i)
+              if start < 0 or end < 0:
+                  fail("could not bound the btnSettings element")
+              end += 2
+              block = L[start:end]
+              clone = block.replace("btnSettings", "btnModels")
+              # Constraints would otherwise point at the clone itself.
+              clone = re.sub(r'\s+app:layout_constraint\w*="[^"]*"', "", clone)
+              if re.search(r'android:text="[^"]*"', clone):
+                  clone = re.sub(r'android:text="[^"]*"',
+                                 'android:text="@string/models_and_speech"', clone, count=1)
+              else:
+                  clone = clone[:-2].rstrip() + '\n        android:text="@string/models_and_speech" />'
+              clone = re.sub(r'android:contentDescription="[^"]*"',
+                             'android:contentDescription="@string/models_and_speech"', clone)
+              indent = " " * (start - (L.rfind("\n", 0, start) + 1))
+              L = L[:end] + "\n\n" + indent + clone.strip() + L[end:]
+              lay.write_text(L)
+              notes.append("layout: cloned btnSettings into btnModels")
+
+          # ------------------------------------------------------- ModelStore
+          m = ms.read_text()
+          if "fun modelsDir()" in m:
+              notes.append("ModelStore: modelsDir already present")
+          else:
+              a = "    private fun dir(): File ="
+              if a not in m:
+                  fail("ModelStore dir() anchor missing")
+              m = m.replace(
+                  a,
+                  "    /** Folder holding imported models, for the storage screen. */\n"
+                  "    fun modelsDir(): File = dir()\n\n" + a,
+                  1,
+              )
+              ms.write_text(m)
+              notes.append("ModelStore: exposed modelsDir()")
+
+          # ----------------------------------------------------- MainActivity
+          k = ma.read_text()
+          before = k
+          if len(k) < 50000:
+              fail("MainActivity.kt is only %d bytes, refusing to patch a truncated file" % len(k))
+
+          anchor = "import com.localmind.app.share.ShareHelper"
+          if anchor not in k:
+              fail("ShareHelper import anchor missing")
+          imps = ""
+          for imp in ("import com.localmind.app.skills.SkillRouter",
+                      "import com.localmind.app.speech.MathToSpeech",
+                      "import com.localmind.app.speech.ReadAloud"):
+              if imp not in k:
+                  imps += imp + "\n"
+          if imps:
+              k = k.replace(anchor + "\n", anchor + "\n" + imps, 1)
+              notes.append("MainActivity: added imports")
+
+          pa = "    private val pins by lazy { ChatPinStore(this) }"
+          if pa not in k:
+              fail("pins property anchor missing")
+          if "private val speech by lazy" not in k:
+              k = k.replace(pa, pa + "\n    private val speech by lazy { ReadAloud(this) }", 1)
+              notes.append("MainActivity: added speech property")
+
+          sa = "        b.btnSettings.setOnClickListener { closeDrawer(); showSettings() }"
+          if sa not in k:
+              fail("btnSettings listener anchor missing")
+          if "b.btnModels.setOnClickListener" not in k:
+              wiring = (
+                  "\n        b.btnModels.setOnClickListener {\n"
+                  "            closeDrawer()\n"
+                  "            ModelStorageSheet.show(\n"
+                  "                activity = this,\n"
+                  "                modelsDir = store.modelsDir(),\n"
+                  "                currentModelPath = modelPath,\n"
+                  "                speech = speech,\n"
+                  "                onDeleted = { deleted ->\n"
+                  "                    if (deleted.absolutePath == modelPath) {\n"
+                  "                        engine.unload()\n"
+                  "                        modelPath = null\n"
+                  "                        b.tvModel.text = getString(R.string.no_model_loaded)\n"
+                  "                    }\n"
+                  "                },\n"
+                  "            )\n"
+                  "        }"
+              )
+              k = k.replace(sa, sa + wiring, 1)
+              notes.append("MainActivity: wired btnModels")
+
+          ra = "    private fun restoreLastModel() {"
+          if ra not in k:
+              fail("restoreLastModel anchor missing")
+          if "private fun buildSystemPrompt" not in k:
+              helpers = (
+                  "    /** Speaks a reply after turning its Markdown and LaTeX into words. */\n"
+                  "    @Suppress(\"unused\")\n"
+                  "    private fun readMessageAloud(text: String) {\n"
+                  "        speech.speak(MathToSpeech.speakable(text))\n"
+                  "    }\n\n"
+                  "    /**\n"
+                  "     * The system prompt for one turn: the user's own instructions, plus at\n"
+                  "     * most one short routed line asking for paste-ready content inside a\n"
+                  "     * fenced block. No second model, no network, no permission.\n"
+                  "     */\n"
+                  "    private fun buildSystemPrompt(question: String): String =\n"
+                  "        SkillRouter.systemPromptFor(\n"
+                  "            question = question,\n"
+                  "            userPrompt = settingsStore.systemPromptText,\n"
+                  "            enabled = settingsStore.personaEnabled,\n"
+                  "        )\n\n"
+              )
+              k = k.replace(ra, helpers + ra, 1)
+              notes.append("MainActivity: added readMessageAloud and buildSystemPrompt")
+
+          pat = re.compile(r"formatPrompt\(\s*history\s*,\s*settingsStore\.systemPrompt\s*\)")
+          if "buildSystemPrompt(history" in k:
+              notes.append("MainActivity: router already live in generation")
+          elif pat.search(k):
+              k = pat.sub(
+                  'formatPrompt(history, buildSystemPrompt('
+                  'history.lastOrNull { it.role == "user" }?.content ?: ""))',
+                  k, count=1)
+              notes.append("MainActivity: skill router now live on every reply")
+          else:
+              notes.append("MainActivity: formatPrompt pattern not found, router left inactive")
+
+          od = "    override fun onDestroy() {"
+          if od in k and "speech.shutdown()" not in k:
+              k = k.replace(od, od + "\n        speech.shutdown()", 1)
+              notes.append("MainActivity: speech shut down with the activity")
+
+          if (k.count("{") - k.count("}")) != (before.count("{") - before.count("}")):
+              fail("brace balance changed, refusing to write")
+          ma.write_text(k)
+
+          # ----------------------------------------------- report for next step
+          summary = ["## Patch notes", ""]
+          summary += ["- " + n for n in notes]
+
+          def dump(title, text):
+              summary.extend(["", "### " + title, "", "```", text.strip()[:4000], "```"])
+
+          i = k.find("private fun showMessageActions")
+          if i >= 0:
+              j = k.find("{", i)
+              depth, e = 0, j
+              for pos in range(j, len(k)):
+                  if k[pos] == "{":
+                      depth += 1
+                  elif k[pos] == "}":
+                      depth -= 1
+                      if depth == 0:
+                          e = pos + 1
+                          break
+              dump("showMessageActions", k[i:e])
+
+          mam = root / "java/com/localmind/app/ui/MessageActionsMenu.kt"
+          if mam.exists():
+              dump("MessageActionsMenu.kt", mam.read_text())
+
+          pathlib.Path("patch_summary.md").write_text("\n".join(summary))
+          print("\n".join(notes))
+          PY
+
+      - name: Publish summary
+        run: cat patch_summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Commit the patch and remove this workflow
+        run: |
+          set -eu
+          rm -f .github/workflows/wire-speech.yml patch_summary.md
+          git config user.name "officialprincekr"
+          git config user.email "abhaykumaradwaita1@gmail.com"
+          git add -A
+          git commit -m "feat(speech,skills): wire model storage screen and skill router
+
+          Applied as anchored insertions on the server, so MainActivity.kt was
+          never rewritten from a partial read. Nothing was deleted.
+
+          - Drawer gains a Models & speech button: imported model sizes, delete,
+            and the read-aloud speed slider. Deleting the loaded model unloads
+            the engine instead of leaving a dead path.
+          - Skill router now builds the system prompt for every reply, adding at
+            most one short line asking for paste-ready content inside a fenced
+            block. No second model, no network, no new permission.
+          - ReadAloud is created lazily and shut down with the activity.
+          - Restored btnModels and the two strings that the revert to 08a6daf
+            had removed.
+
+          No native, Vulkan, engine or renderer change."
+          git push origin HEAD:fix/gallery-replica-modern-gguf

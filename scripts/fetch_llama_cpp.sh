@@ -3,7 +3,7 @@
 # Keep this pinned for reproducible Android builds while supporting current GGUFs.
 set -euo pipefail
 
-LLAMA_TAG="${LLAMA_TAG:-v1.1.1}"
+LLAMA_TAG="${LLAMA_TAG:-b13559}"
 TARGET="app/src/main/cpp/llama.cpp"
 
 rm -rf "$TARGET"

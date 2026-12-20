@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  LLAMA_TAG: b6000
+  LLAMA_TAG: b13559
   NDK_VERSION: 27.2.12479018
   APP_VERSION: 2.0.1
 

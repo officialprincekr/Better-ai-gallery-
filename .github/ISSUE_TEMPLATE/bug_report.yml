@@ -24,6 +24,14 @@ body:
       options: [CPU, GPU, CPU + GPU]
     validations:
       required: true
+  - type: dropdown
+    id: feature_area
+    attributes:
+      label: Feature Area
+      description: Which feature does this issue affect?
+      options: [Chat, Voice Input, Read-Aloud (TTS), Model Loading, Import, UI/Accessibility, Other]
+    validations:
+      required: true
   - type: textarea
     id: what
     attributes:

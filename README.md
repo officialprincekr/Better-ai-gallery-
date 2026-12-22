@@ -42,9 +42,28 @@ The layer count is read from the GGUF header before loading. Changing the mode r
 
 1. Tap **Choose model** and pick a `.gguf` from internal storage.
 2. Pick an accelerator.
-3. Type a message. The stop button interrupts the reply; the model stays loaded.
+3. Type a message - OR - tap the **Microphone** button for voice input
+4. The stop button interrupts the reply; the model stays loaded.
 
 Start small: Qwen2.5 1.5B, Gemma 2 2B or Llama 3.2 1B in `Q4_K_M`. The file should fit in free RAM with about 1 GB to spare.
+
+## New Features
+
+### Voice Input
+- Tap the **Microphone** button on the composer to speak your message
+- Speech-to-text converts your voice to text and feeds it into the chat
+- Works with all supported GGUF models
+- Hold the button to stop listening if needed
+
+### Read-Aloud (Text-to-Speech)
+- Tap the **Listen** button to hear assistant messages read aloud
+- Voice output reads chat messages with natural speech
+- Can be toggled on/off in the app
+
+### Accessibility Enhancements
+- Text size automatically scales with system font settings
+- Improved contrast ratios for better readability
+- Screen reader friendly labels on all interactive elements
 
 ## Build locally
 
@@ -73,6 +92,7 @@ scripts/                 Dependency fetchers and APK verification
 2. The APK contains the library, `chat.html` and KaTeX.
 3. No unpackaged `libc++_shared.so` dependency.
 4. An x86_64 emulator loads a real GGUF model and generates tokens.
+5. Voice input and TTS features are included and tested
 
 ## Licence
 

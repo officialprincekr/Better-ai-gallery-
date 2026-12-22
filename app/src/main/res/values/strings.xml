@@ -22,4 +22,15 @@
     <string name="load_falling_back_cpu">GPU loading failed, so LocalMind switched to CPU.</string>
     <string name="engine_error_title">Inference engine unavailable</string>
     <string name="copied">Copied</string>
+    <string name="action_microphone">Microphone / voice input</string>
+    <string name="action_listen">Listen / read aloud</string>
+    <string name="voice_start">Tap to speak</string>
+    <string name="voice_stop">Stop listening</string>
+    <string name="tts_start">Start reading aloud</string>
+    <string name="tts_stop">Stop reading</string>
+    <string name="tts_speed">Speech speed</string>
+    <string name="voice_permission">Microphone permission required for voice input</string>
+    <string name="tts_permission">Text-to-speech unavailable</string>
+    <string name="accessibility_mode">Accessibility mode</string>
+    <string name="text_scale">Text size</string>
 </resources>

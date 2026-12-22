@@ -2,6 +2,13 @@
 
 All notable changes to LocalMind are recorded here.
 
+## 2.1.0
+
+### Added
+- **Voice input**: Microphone button on the composer using Android SpeechRecognizer. Speech is converted to text and sent to the local model.
+- **Read-aloud (TTS)**: Listen button reads assistant messages aloud using Android TextToSpeech.
+- **Accessibility**: Text scaling support via system font scale, and content descriptions on all new interactive elements.
+
 ## 2.0.0
 
 Complete rebuild. The previous `GGUF Lite` builds failed to load models on device and the chat input was hidden by the keyboard.

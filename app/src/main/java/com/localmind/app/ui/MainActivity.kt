@@ -361,7 +361,21 @@ class MainActivity : AppCompatActivity() {
                 true
             }
             R.id.action_skills -> {
-                SkillsSheet.show(this, skillManager, networkMonitor.isOnline()) { skill ->
+                SkillsSheet.show(
+                    context = this,
+                    skillManager = skillManager,
+                    isOnline = networkMonitor.isOnline(),
+                    onImportUrl = { url ->
+                        lifecycleScope.launch {
+                            val res = skillManager.importFromGitHub(url)
+                            if (res.ok && res.skill != null) {
+                                toast(getString(R.string.skill_import_ok, res.skill.displayName))
+                            } else {
+                                alert(getString(R.string.skill_import_title), res.error)
+                            }
+                        }
+                    },
+                ) { skill ->
                     b.etInput.setText(skill.example)
                     b.etInput.setSelection(b.etInput.text.length)
                     b.etInput.requestFocus()
@@ -1021,7 +1035,8 @@ class MainActivity : AppCompatActivity() {
 
         // Check offline/online skills first so skills like /calc and /info work even without a GGUF loaded.
         val match = skillMediator.match(text)
-        if (match != null) {
+        val promptSkill = match?.skill as? com.localmind.app.skills.PromptSkill
+        if (match != null && promptSkill == null) {
             dismissSlashPopup()
             clearDraft()
             b.etInput.setText("")
@@ -1052,16 +1067,19 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
+        val userTurnText = if (promptSkill != null) match.input.ifBlank { text } else text
+        val effectiveSystemPrompt = promptSkill?.systemPrompt ?: genSettings.systemPrompt
+
         dismissSlashPopup()
         clearDraft()
         b.etInput.setText("")
-        history.add(Turn("user", text))
+        history.add(Turn("user", userTurnText))
         addMessage("user", text)
         addMessage("assistant", "")
         evalJs("if(window.setThinking)setThinking(true);")
         updateContextMeter()
 
-        val prompt = engine.formatPrompt(history, genSettings.systemPrompt)
+        val prompt = engine.formatPrompt(history, effectiveSystemPrompt)
         val sb = StringBuilder()
         var tokens = 0
         var firstTokenMs = 0L

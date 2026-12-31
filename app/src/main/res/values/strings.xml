@@ -125,4 +125,15 @@
     <string name="app_lock_title">Unlock LocalMind</string>
     <string name="app_lock_subtitle">Authenticate to access your private chats and notes</string>
     <string name="error_generic">Something went wrong. Please try again.</string>
+    <string name="skill_import_github">Import skill from GitHub</string>
+    <string name="skill_import_title">Import GitHub Skill</string>
+    <string name="skill_import_hint">https://github.com/user/repo/blob/main/SKILL.md</string>
+    <string name="skill_import_msg">Paste a GitHub link to a SKILL.md or skill.json file. Only prompt data is imported — no code is executed.</string>
+    <string name="skill_import_action">Import</string>
+    <string name="skill_import_ok">Imported skill: %1$s</string>
+    <string name="skill_import_needs_net">Internet connection is required to import skills from GitHub.</string>
+    <string name="skill_badge_custom">CUSTOM · OFFLINE</string>
+    <string name="skill_delete_title">Remove custom skill?</string>
+    <string name="skill_delete_msg">Remove \'%1$s\' from saved skills?</string>
+    <string name="skill_delete_ok">Removed skill: %1$s</string>
 </resources>
